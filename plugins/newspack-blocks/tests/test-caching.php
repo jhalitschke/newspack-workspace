@@ -230,6 +230,8 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 			'is_regenerating'     => false,
 			'current_block_index' => 0,
 			'content_changed_at'  => null,
+			'page_blocks'         => [],
+			'page_needs_regeneration' => false,
 			'can_serve_all_blocks_from_cache' => true,
 		] as $property_name => $default ) {
 			$property = $reflection->getProperty( $property_name );
@@ -343,13 +345,29 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 	 * @return array Job array.
 	 */
 	private function make_job( $block_data, $cache_keys, $lock_key ) {
+		$blocks = [];
+		foreach ( $cache_keys as $cache_key ) {
+			$blocks[] = [
+				'block_data' => $block_data,
+				'cache_key'  => $cache_key,
+			];
+		}
 		return [
-			'block_data'  => $block_data,
+			'blocks'      => $blocks,
 			'cache_group' => self::CACHE_GROUP_FOR_TEST,
-			'cache_keys'  => $cache_keys,
 			'lock_key'    => $lock_key,
 			'post_id'     => 0,
 		];
+	}
+
+	/**
+	 * The cache keys a queued job will refresh, in order.
+	 *
+	 * @param array $job Queued job.
+	 * @return string[] Cache keys.
+	 */
+	private function job_cache_keys( $job ) {
+		return array_column( $job['blocks'], 'cache_key' );
 	}
 
 	/**
@@ -417,12 +435,14 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 
 		$this->assertSame( '<div>stale content</div>', $result, 'Stale-but-valid cached content should still be served.' );
 
+		$this->invoke_static_method( 'queue_page_regeneration', [] );
+
 		$queue = $this->get_static_property( 'regeneration_queue' );
 		$this->assertCount( 1, $queue, 'A regeneration job should have been queued for the stale block.' );
 
 		$job = reset( $queue );
 		$this->assertSame( $group, $job['cache_group'] );
-		$this->assertContains( $cache_key, $job['cache_keys'] );
+		$this->assertContains( $cache_key, $this->job_cache_keys( $job ) );
 		$this->assertTrue( $this->lock_is_held( $job['lock_key'], $group ), 'Queueing a job should take the regeneration lock.' );
 	}
 
@@ -439,6 +459,8 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 		$result = Newspack_Blocks_Caching::maybe_serve_cached_block( null, $block_data );
 
 		$this->assertNull( $result, 'A cache entry past the hard TTL should not be served, forcing a synchronous render.' );
+
+		$this->invoke_static_method( 'queue_page_regeneration', [] );
 		$this->assertEmpty( $this->get_static_property( 'regeneration_queue' ), 'No regeneration job should be queued for a discarded (hard-expired) entry.' );
 	}
 
@@ -456,6 +478,8 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 		$result = Newspack_Blocks_Caching::maybe_serve_cached_block( null, $block_data );
 
 		$this->assertNull( $result, 'With SWR disabled, an entry past the soft TTL must not be served.' );
+
+		$this->invoke_static_method( 'queue_page_regeneration', [] );
 		$this->assertEmpty( $this->get_static_property( 'regeneration_queue' ), 'With SWR disabled, no regeneration job should be queued.' );
 		$this->assertSame(
 			NEWSPACK_BLOCKS_CACHE_BLOCKS_TIME,
@@ -467,11 +491,12 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 	}
 
 	/**
-	 * Two identical block configurations (duplicated on the same page) that
-	 * are both stale should only produce a single regeneration job, with both
-	 * per-instance cache keys recorded against it.
+	 * Two identical block configurations duplicated on one page belong to that
+	 * page's single job, and each keeps its own entry. They are deliberately not
+	 * merged into one render: their entries differ precisely because the second
+	 * instance excludes what the first one shows.
 	 */
-	public function test_duplicate_stale_blocks_produce_single_regeneration_job() {
+	public function test_duplicate_stale_blocks_share_a_job_but_keep_their_own_entries() {
 		$this->go_to_singular_post();
 
 		$attrs        = [ 'duplicate-test' => true ];
@@ -497,19 +522,84 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 		Newspack_Blocks_Caching::maybe_serve_cached_block( null, $block_data_1 );
 		Newspack_Blocks_Caching::maybe_serve_cached_block( null, $block_data_2 );
 
+		$this->invoke_static_method( 'queue_page_regeneration', [] );
+
 		$queue = $this->get_static_property( 'regeneration_queue' );
-		$this->assertCount( 1, $queue, 'Duplicate block configurations should only produce a single regeneration job.' );
+		$this->assertCount( 1, $queue, 'A page produces one regeneration job, whatever its blocks.' );
 
 		$job = reset( $queue );
 		$this->assertSame( $cache_group, $job['cache_group'] );
-		$this->assertContains( $cache_key_1, $job['cache_keys'], 'The first instance\'s cache key should be recorded on the shared job.' );
-		$this->assertContains( $cache_key_2, $job['cache_keys'], 'The second instance\'s cache key should be recorded on the shared job.' );
-		$this->assertCount( 2, $job['cache_keys'], 'Both duplicate instances\' cache keys should be tracked so both get refreshed.' );
+		$this->assertSame(
+			[ $cache_key_1, $cache_key_2 ],
+			$this->job_cache_keys( $job ),
+			'Both instances are in the job, in document order, each with its own entry to refresh.'
+		);
+	}
+
+	/**
+	 * The point of rendering a page's blocks as one ordered job. The second block
+	 * has to keep excluding what the first one shows; regenerated on its own it
+	 * would start from an empty accumulator and lead with the same newest posts,
+	 * so a page carrying several of these blocks would repeat stories after its
+	 * first background refresh.
+	 */
+	public function test_a_pages_blocks_are_regenerated_without_repeating_posts() {
+		$titles = [];
+		foreach ( range( 1, 6 ) as $number ) {
+			$title    = 'DEDUPTEST-' . $number;
+			$titles[] = $title;
+			self::factory()->post->create(
+				[
+					'post_status' => 'publish',
+					'post_title'  => $title,
+				]
+			);
+		}
+
+		$lock_key = 'lock_page_' . self::CACHE_GROUP_FOR_TEST . '_0';
+		$this->invoke_static_method( 'acquire_regeneration_lock', [ $lock_key, self::CACHE_GROUP_FOR_TEST ] );
+
+		Newspack_Blocks_Caching::handle_regeneration_job(
+			$this->make_job(
+				$this->get_cacheable_block_data(
+					[
+						'postsToShow' => 2,
+						'postType'    => [ 'post' ],
+					]
+				),
+				[ 'np_cached_block_dedup_0', 'np_cached_block_dedup_1' ],
+				$lock_key
+			)
+		);
+
+		$first  = wp_cache_get( 'np_cached_block_dedup_0', self::CACHE_GROUP_FOR_TEST );
+		$second = wp_cache_get( 'np_cached_block_dedup_1', self::CACHE_GROUP_FOR_TEST );
+		$this->assertIsArray( $first, 'The first block of the page was regenerated.' );
+		$this->assertIsArray( $second, 'The second block of the page was regenerated.' );
+
+		$in_first  = [];
+		$in_second = [];
+		foreach ( $titles as $title ) {
+			if ( false !== strpos( $first['cached_content'], $title ) ) {
+				$in_first[] = $title;
+			}
+			if ( false !== strpos( $second['cached_content'], $title ) ) {
+				$in_second[] = $title;
+			}
+		}
+
+		$this->assertNotEmpty( $in_first, 'The first block lists posts.' );
+		$this->assertNotEmpty( $in_second, 'The second block lists posts.' );
+		$this->assertSame(
+			[],
+			array_values( array_intersect( $in_first, $in_second ) ),
+			'A block regenerated after another on the same page must not repeat its posts.'
+		);
 	}
 
 	/**
 	 * The regeneration lock is what stops concurrent requests from all rendering
-	 * the same stale block. Once one request holds it, a later request finding the
+	 * the same stale page. Once one request holds it, a later request finding the
 	 * same entry stale must not queue a second job.
 	 */
 	public function test_held_lock_prevents_a_second_request_from_queueing() {
@@ -519,14 +609,18 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 		$this->seed_cache_entry( $block_data, NEWSPACK_BLOCKS_CACHE_BLOCKS_TIME + 5, '<div>stale content</div>' );
 
 		Newspack_Blocks_Caching::maybe_serve_cached_block( null, $block_data );
+		$this->invoke_static_method( 'queue_page_regeneration', [] );
 		$this->assertCount( 1, $this->get_static_property( 'regeneration_queue' ), 'The first request should queue a job.' );
 
 		// Simulate a second, concurrent request: fresh per-request state, but the
 		// lock taken by the first request is still held.
 		$this->set_static_property( 'regeneration_queue', [] );
+		$this->set_static_property( 'page_blocks', [] );
+		$this->set_static_property( 'page_needs_regeneration', false );
 		$this->set_static_property( 'current_block_index', 0 );
 
 		Newspack_Blocks_Caching::maybe_serve_cached_block( null, $block_data );
+		$this->invoke_static_method( 'queue_page_regeneration', [] );
 
 		$this->assertEmpty(
 			$this->get_static_property( 'regeneration_queue' ),
@@ -552,6 +646,8 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 		$served = Newspack_Blocks_Caching::maybe_serve_cached_block( null, $block_data );
 
 		$this->assertSame( '<div>content from before the publish</div>', $served, 'The entry is still served, immediately.' );
+
+		$this->invoke_static_method( 'queue_page_regeneration', [] );
 		$this->assertCount(
 			1,
 			$this->get_static_property( 'regeneration_queue' ),
@@ -599,7 +695,7 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 		$this->set_static_property( 'content_changed_at', time() - ( NEWSPACK_BLOCKS_CACHE_STALE_GRACE + 30 ) );
 		$this->invoke_static_method(
 			'acquire_regeneration_lock',
-			[ $this->invoke_static_method( 'get_regeneration_lock_key', [ $cache_key, $cache_group ] ), $cache_group ]
+			[ $this->invoke_static_method( 'get_page_lock_key', [ $cache_group, (int) get_the_ID() ] ), $cache_group ]
 		);
 
 		$cached = Newspack_Blocks_Caching::get_cached_block_data( $block_data );
@@ -626,6 +722,8 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 		$served = Newspack_Blocks_Caching::maybe_serve_cached_block( null, $block_data );
 
 		$this->assertSame( '<div>still correct</div>', $served, 'With no content change recorded, an old entry stays servable.' );
+
+		$this->invoke_static_method( 'queue_page_regeneration', [] );
 		$this->assertCount( 1, $this->get_static_property( 'regeneration_queue' ), 'It is still refreshed in the background.' );
 	}
 
@@ -759,8 +857,10 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 	/**
 	 * On the inline fallback path the response is detached but the PHP worker is
 	 * not. A page whose blocks all go stale at once — what a publish does — must
-	 * not occupy that worker for the sum of every cold render; the jobs over the
-	 * limit release their locks for a later request to pick up.
+	 * not occupy that worker for the sum of every cold render. It is skipped whole
+	 * rather than part way, because a page's entries are only consistent with each
+	 * other when they are written as one set, and its lock is released so a later
+	 * request or Action Scheduler can pick it up.
 	 *
 	 * Exercises the inline loop directly: reaching it through regenerate_stale_blocks()
 	 * would need fastcgi_finish_request(), which the CLI SAPI running these tests
@@ -773,28 +873,38 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 		add_filter( 'newspack_blocks_cache_max_inline_regenerations', $cap );
 
 		$block_data = $this->get_renderable_block_data( 'inline regenerated' );
-		$queue      = [];
-		$lock_keys  = [];
-		foreach ( [ 'first', 'second' ] as $name ) {
-			$lock_key           = 'lock_' . self::CACHE_GROUP_FOR_TEST . '_np_cached_block_' . $name;
-			$lock_keys[ $name ] = $lock_key;
-			$this->invoke_static_method( 'acquire_regeneration_lock', [ $lock_key, self::CACHE_GROUP_FOR_TEST ] );
-			$queue[ $name ] = $this->make_job( $block_data, [ 'np_cached_block_' . $name . '_0' ], $lock_key );
-		}
+
+		$small_lock = 'lock_page_' . self::CACHE_GROUP_FOR_TEST . '_1';
+		$big_lock   = 'lock_page_' . self::CACHE_GROUP_FOR_TEST . '_2';
+		$this->invoke_static_method( 'acquire_regeneration_lock', [ $small_lock, self::CACHE_GROUP_FOR_TEST ] );
+		$this->invoke_static_method( 'acquire_regeneration_lock', [ $big_lock, self::CACHE_GROUP_FOR_TEST ] );
+
+		$queue = [
+			$small_lock => $this->make_job( $block_data, [ 'np_cached_block_small_0' ], $small_lock ),
+			$big_lock   => $this->make_job(
+				$block_data,
+				[ 'np_cached_block_big_0', 'np_cached_block_big_1' ],
+				$big_lock
+			),
+		];
 
 		$this->invoke_static_method( 'regenerate_queue_inline', [ $queue ] );
 
 		$this->assertIsArray(
-			wp_cache_get( 'np_cached_block_first_0', self::CACHE_GROUP_FOR_TEST ),
-			'The job within the limit should have been regenerated.'
+			wp_cache_get( 'np_cached_block_small_0', self::CACHE_GROUP_FOR_TEST ),
+			'A page within the limit should have been regenerated.'
 		);
 		$this->assertFalse(
-			wp_cache_get( 'np_cached_block_second_0', self::CACHE_GROUP_FOR_TEST ),
-			'The job over the limit must not run.'
+			wp_cache_get( 'np_cached_block_big_0', self::CACHE_GROUP_FOR_TEST ),
+			'A page over the limit must not run at all, not even its first block.'
 		);
 		$this->assertFalse(
-			$this->lock_is_held( $lock_keys['second'], self::CACHE_GROUP_FOR_TEST ),
-			'A skipped job must release its lock so a later request can pick it up.'
+			wp_cache_get( 'np_cached_block_big_1', self::CACHE_GROUP_FOR_TEST ),
+			'A page over the limit must not run.'
+		);
+		$this->assertFalse(
+			$this->lock_is_held( $big_lock, self::CACHE_GROUP_FOR_TEST ),
+			'A skipped page must release its lock so a later request can pick it up.'
 		);
 
 		remove_filter( 'newspack_blocks_cache_max_inline_regenerations', $cap );
@@ -978,7 +1088,7 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 
 		$job = $this->make_job( $block_data, [ $cache_key ], 'lock_whatever' );
 
-		foreach ( [ 'lock_key', 'cache_group', 'cache_keys', 'block_data' ] as $missing_field ) {
+		foreach ( [ 'lock_key', 'cache_group', 'blocks' ] as $missing_field ) {
 			$broken = $job;
 			unset( $broken[ $missing_field ] );
 
@@ -995,19 +1105,31 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 		Newspack_Blocks_Caching::handle_regeneration_job( 'not an array at all' );
 		$this->assertSame( '<p>untouched</p>', wp_cache_get( $cache_key, self::CACHE_GROUP_FOR_TEST )['cached_content'] );
 
-		// Present but of the wrong type: block_data is handed to render_block() and
-		// cache_keys is iterated, so a scalar in either slot has to be rejected as
-		// firmly as a missing one.
-		foreach ( [ 'block_data', 'cache_keys' ] as $array_field ) {
-			$wrong_type                 = $job;
-			$wrong_type[ $array_field ] = 'a string, not an array';
+		// Present but the wrong shape. The list is iterated, each block_data is handed
+		// to render_block() and each cache_key is written to, so a scalar in any of
+		// those slots has to be rejected as firmly as a missing field.
+		$wrong_shapes = [
+			'a scalar block list'       => 'a string, not an array',
+			'a scalar block entry'      => [ 'not an array' ],
+			'a block without a key'     => [ [ 'block_data' => $block_data ] ],
+			'a block without data'      => [ [ 'cache_key' => $cache_key ] ],
+			'a block whose data is not' => [
+				[
+					'block_data' => 'a string, not an array',
+					'cache_key'  => $cache_key,
+				],
+			],
+		];
+		foreach ( $wrong_shapes as $description => $blocks ) {
+			$broken           = $job;
+			$broken['blocks'] = $blocks;
 
-			Newspack_Blocks_Caching::handle_regeneration_job( $wrong_type );
+			Newspack_Blocks_Caching::handle_regeneration_job( $broken );
 
 			$this->assertSame(
 				'<p>untouched</p>',
 				wp_cache_get( $cache_key, self::CACHE_GROUP_FOR_TEST )['cached_content'],
-				sprintf( 'A job whose %s is not an array must be dropped without touching the cache.', $array_field )
+				sprintf( 'A job carrying %s must be dropped without touching the cache.', $description )
 			);
 		}
 	}

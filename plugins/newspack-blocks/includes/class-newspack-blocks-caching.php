@@ -58,15 +58,35 @@ class Newspack_Blocks_Caching {
 	private static $current_block_index = 0;
 
 	/**
-	 * Queue of pending background regeneration jobs for this request, keyed by
-	 * a dedup key derived from the block's identity (cache group + cache key
-	 * with the per-request instance index stripped). Each job is an array:
-	 * [ 'block_data' => array, 'cache_group' => string, 'cache_keys' => string[],
-	 * 'lock_key' => string, 'post_id' => int ].
+	 * Pending background regeneration job for this request, keyed by its lock key.
+	 * One page is rendered per request, so this holds at most one job:
+	 * [ 'blocks' => [ [ 'block_data' => array, 'cache_key' => string ], ... ],
+	 * 'cache_group' => string, 'lock_key' => string, 'post_id' => int ].
 	 *
 	 * @var array<string, array>
 	 */
 	private static $regeneration_queue = [];
+
+	/**
+	 * Every cacheable block instance served from cache in this request, in document
+	 * order, as [ 'block_data', 'cache_key', 'cache_group', 'post_id' ].
+	 *
+	 * A regeneration renders this whole list, in this order, as one job. Rendering a
+	 * single block on its own would start from an empty deduplication accumulator,
+	 * so the refreshed block would stop excluding the posts the blocks above it
+	 * show, and a page carrying several of them would repeat stories.
+	 *
+	 * @var array<int, array>
+	 */
+	private static $page_blocks = [];
+
+	/**
+	 * Whether any block served from cache in this request was stale, and so whether
+	 * this page's entries need regenerating.
+	 *
+	 * @var bool
+	 */
+	private static $page_needs_regeneration = false;
 
 	/**
 	 * True only while a regeneration job is forcing a fresh render_block() call,
@@ -601,7 +621,7 @@ class Newspack_Blocks_Caching {
 			// synchronously alongside it would duplicate the exact work that is
 			// running, which is what this whole layer exists to avoid; keep serving
 			// the entry and let that job replace it.
-			if ( self::regeneration_is_in_flight( $cache_key, $cache_group ) ) {
+			if ( self::regeneration_is_in_flight( $cache_group ) ) {
 				self::debug_log( sprintf( 'Serving out-of-date item %s in group %s: a regeneration is in flight', $cache_key, $cache_group ) );
 			} else {
 				self::debug_log( sprintf( 'Discarding item %s in group %s: content changed and the stale grace window has passed', $cache_key, $cache_group ) );
@@ -661,8 +681,20 @@ class Newspack_Blocks_Caching {
 			return $block_html;
 		}
 
+		// Recorded rather than queued per block: the job is assembled at shutdown from
+		// the whole page, because the blocks have to be re-rendered together and in
+		// this order for deduplication between them to come out the same.
+		self::$page_blocks[] = [
+			'block_data'  => $block_data,
+			'cache_key'   => $cached_data['cache_key'],
+			'cache_group' => $cached_data['cache_group'],
+			// Recorded here, while the main query is still in scope, so an out-of-band
+			// job can re-establish the post context; see setup_regeneration_context().
+			'post_id'     => is_singular() ? (int) get_the_ID() : 0,
+		];
+
 		if ( ! empty( $cached_data['is_stale'] ) ) {
-			self::queue_regeneration( $block_data, $cached_data['cache_key'], $cached_data['cache_group'] );
+			self::$page_needs_regeneration = true;
 		}
 
 		if ( 'newspack-blocks/homepage-articles' === $block_data['blockName'] ) {
@@ -675,81 +707,77 @@ class Newspack_Blocks_Caching {
 	}
 
 	/**
-	 * Queue a background regeneration job for a stale cached block, deduping on
-	 * the block's identity (not the raw, per-instance cache key) so that multiple
-	 * occurrences of an identical block configuration on the same page only
-	 * trigger one regeneration render, while still refreshing every instance's
-	 * own cache entry once that render completes.
+	 * Queue one background regeneration job for this page, if any of its blocks was
+	 * served stale.
 	 *
-	 * @param array  $block_data  Parsed block data.
-	 * @param string $cache_key   The specific cache key for this block instance.
-	 * @param string $cache_group The cache group for this block instance.
+	 * The job carries every block instance the page served from cache, in document
+	 * order, and the worker renders them in that order under one deduplication
+	 * accumulator. Rendering only the stale ones, or each one separately, would let
+	 * a refreshed block repeat the posts shown by a block above it.
+	 *
+	 * Identical block configurations are no longer merged into one render: their
+	 * entries differ precisely because each instance excludes what came before it,
+	 * which is what the per-request instance index exists to express.
 	 */
-	protected static function queue_regeneration( $block_data, $cache_key, $cache_group ) {
+	protected static function queue_page_regeneration() {
+		if ( ! self::$page_needs_regeneration || empty( self::$page_blocks ) ) {
+			return;
+		}
+
 		// Blocks render to nothing in feeds, so a regeneration job would only ever
-		// produce an empty entry. Nothing to warm here.
+		// produce empty entries. Nothing to warm here.
 		if ( is_feed() ) {
 			return;
 		}
 
-		$dedup_key = self::get_dedup_key( $cache_key, $cache_group );
+		// The cache group and post are a property of the request, so every recorded
+		// block shares them; the first entry is as good as any.
+		$cache_group = self::$page_blocks[0]['cache_group'];
+		$post_id     = (int) self::$page_blocks[0]['post_id'];
+		$lock_key    = self::get_page_lock_key( $cache_group, $post_id );
 
-		if ( isset( self::$regeneration_queue[ $dedup_key ] ) ) {
-			self::$regeneration_queue[ $dedup_key ]['cache_keys'][] = $cache_key;
-			return;
-		}
-
-		$lock_key = self::get_regeneration_lock_key( $cache_key, $cache_group );
 		if ( ! self::acquire_regeneration_lock( $lock_key, $cache_group ) ) {
-			// Another request already holds the lock and is regenerating this block.
+			// Another request already holds the lock and is regenerating this page.
 			return;
 		}
 
-		self::$regeneration_queue[ $dedup_key ] = [
-			'block_data'  => $block_data,
+		$blocks = [];
+		foreach ( self::$page_blocks as $block ) {
+			$blocks[] = [
+				'block_data' => $block['block_data'],
+				'cache_key'  => $block['cache_key'],
+			];
+		}
+
+		self::$regeneration_queue[ $lock_key ] = [
+			'blocks'      => $blocks,
 			'cache_group' => $cache_group,
-			'cache_keys'  => [ $cache_key ],
 			'lock_key'    => $lock_key,
-			// Recorded so an out-of-band job can re-establish the post context this
-			// block was rendered in; see setup_regeneration_context().
-			'post_id'     => is_singular() ? (int) get_the_ID() : 0,
+			'post_id'     => $post_id,
 		];
 	}
 
 	/**
-	 * Identity of a block for queueing and locking purposes. The raw cache key has
-	 * an ever-incrementing per-request instance index appended, so strip it to key
-	 * on the block's actual identity (attributes + cache group) instead.
+	 * Lock key under which a page's regeneration is claimed. One lock per page: its
+	 * blocks are rendered as one job, so they are claimed and released as one.
 	 *
-	 * @param string $cache_key   The specific cache key for a block instance.
-	 * @param string $cache_group The cache group for that block instance.
-	 * @return string Dedup key.
-	 */
-	protected static function get_dedup_key( $cache_key, $cache_group ) {
-		return $cache_group . '_' . preg_replace( '/_\d+$/', '', $cache_key );
-	}
-
-	/**
-	 * Lock key under which a block's regeneration is claimed.
-	 *
-	 * @param string $cache_key   The specific cache key for a block instance.
-	 * @param string $cache_group The cache group for that block instance.
+	 * @param string $cache_group The cache group the page's entries live in.
+	 * @param int    $post_id     The post the blocks were rendered on, or 0.
 	 * @return string Lock key.
 	 */
-	protected static function get_regeneration_lock_key( $cache_key, $cache_group ) {
-		return 'lock_' . self::get_dedup_key( $cache_key, $cache_group );
+	protected static function get_page_lock_key( $cache_group, $post_id ) {
+		return 'lock_page_' . $cache_group . '_' . $post_id;
 	}
 
 	/**
-	 * Whether a regeneration of this block is currently claimed by some request or
+	 * Whether a regeneration of this page is currently claimed by some request or
 	 * scheduled job.
 	 *
-	 * @param string $cache_key   The specific cache key for a block instance.
-	 * @param string $cache_group The cache group for that block instance.
+	 * @param string $cache_group The cache group the page's entries live in.
 	 * @return bool True if a regeneration is in flight.
 	 */
-	protected static function regeneration_is_in_flight( $cache_key, $cache_group ) {
-		$lock_key = self::get_regeneration_lock_key( $cache_key, $cache_group );
+	protected static function regeneration_is_in_flight( $cache_group ) {
+		$lock_key = self::get_page_lock_key( $cache_group, is_singular() ? (int) get_the_ID() : 0 );
 		if ( wp_using_ext_object_cache() ) {
 			return (bool) wp_cache_get( $lock_key, $cache_group );
 		}
@@ -816,6 +844,8 @@ class Newspack_Blocks_Caching {
 	 * synchronously once it passes the hard TTL, exactly as before this layer existed.
 	 */
 	public static function regenerate_stale_blocks() {
+		self::queue_page_regeneration();
+
 		if ( empty( self::$regeneration_queue ) ) {
 			return;
 		}
@@ -873,68 +903,91 @@ class Newspack_Blocks_Caching {
 	 */
 	protected static function regenerate_queue_inline( $queue ) {
 		/**
-		 * Filters how many stale blocks may be regenerated inline in a single
-		 * request, on the fallback path where Action Scheduler isn't available.
+		 * Filters how many blocks a single inline regeneration may render, on the
+		 * fallback path where Action Scheduler isn't available.
 		 *
 		 * The response is already detached at this point, but the PHP worker is not
-		 * free: a page carrying ~30 of these blocks that all go stale at once — which
-		 * is what a publish does — would occupy one worker for the sum of their cold
-		 * render times. Jobs over the limit release their locks and are simply picked
-		 * up by a later request. Zero or less means no limit.
+		 * free: a page carrying ~30 of these blocks — which is what this layer exists
+		 * for — would occupy one worker for the sum of their cold render times. A page
+		 * over the limit is skipped whole rather than rendered part way, because its
+		 * entries are only consistent with each other when they are written as one
+		 * set; it releases its lock and waits for Action Scheduler or a later request.
+		 * Zero or less means no limit.
 		 *
-		 * @param int $max Maximum inline regenerations per request. Default 3.
+		 * @param int $max Maximum blocks rendered inline per request. Default 3.
 		 */
 		$max_inline = (int) apply_filters( 'newspack_blocks_cache_max_inline_regenerations', 3 );
 
-		$regenerated = 0;
 		foreach ( $queue as $job ) {
-			if ( $max_inline > 0 && $regenerated >= $max_inline ) {
+			$block_count = count( $job['blocks'] );
+			if ( $max_inline > 0 && $block_count > $max_inline ) {
 				self::release_regeneration_lock( $job['lock_key'], $job['cache_group'] );
+				self::debug_log(
+					sprintf(
+						'Skipped inline regeneration of %d block(s) in group %s: over the inline limit of %d.',
+						$block_count,
+						$job['cache_group'],
+						$max_inline
+					)
+				);
 				continue;
 			}
 			self::regenerate_job( $job );
-			++$regenerated;
 		}
 	}
 
 	/**
-	 * Action Scheduler callback: regenerate a single stale block.
+	 * Action Scheduler callback: regenerate one page's stale blocks.
 	 *
-	 * @param array $job Queued job, as built by queue_regeneration().
+	 * @param array $job Queued job, as built by queue_page_regeneration().
 	 */
 	public static function handle_regeneration_job( $job ) {
 		// A scheduled job outlives the request that queued it, so it can arrive from a
-		// plugin version that built a different payload. Anything missing a field the
-		// worker relies on is dropped rather than half-processed — in particular a job
-		// without a lock key could never release the lock it was queued under.
+		// plugin version that built a different payload — including the per-block shape
+		// this layer used before it rendered a page as one job. Anything missing a
+		// field the worker relies on is dropped rather than half-processed; in
+		// particular a job without a lock key could never release the lock it was
+		// queued under.
 		if ( ! is_array( $job ) ) {
 			return;
 		}
 
-		foreach ( [ 'block_data', 'cache_keys', 'cache_group', 'lock_key' ] as $required ) {
+		foreach ( [ 'blocks', 'cache_group', 'lock_key' ] as $required ) {
 			if ( empty( $job[ $required ] ) ) {
 				return;
 			}
 		}
 
-		// The two array-shaped fields are consumed structurally — block_data is handed
-		// to render_block(), cache_keys is iterated — so their type is checked too,
-		// not just their presence.
-		if ( ! is_array( $job['block_data'] ) || ! is_array( $job['cache_keys'] ) ) {
+		// The payload is consumed structurally: the list is iterated, each block_data
+		// is handed to render_block() and each cache_key is written to. A job carrying
+		// the right field names with the wrong shape is dropped too, rather than
+		// fataling in the worker.
+		if ( ! is_array( $job['blocks'] ) ) {
 			return;
+		}
+		foreach ( $job['blocks'] as $block ) {
+			if ( ! is_array( $block ) || empty( $block['cache_key'] ) || ! isset( $block['block_data'] ) || ! is_array( $block['block_data'] ) ) {
+				return;
+			}
 		}
 
 		self::regenerate_job( $job );
 	}
 
 	/**
-	 * Render a queued block afresh and write it to every cache key the job covers.
+	 * Render a queued page's blocks afresh, in document order, and write each one to
+	 * its own cache entry.
 	 *
-	 * The lock is released on every exit path, and the existing (stale) cache
-	 * entries are left untouched unless a usable render was produced — a failed or
-	 * empty regeneration must never replace content that is still servable.
+	 * All or nothing. A page's entries are only consistent with one another when
+	 * they come from one ordered pass: each block excludes the posts the blocks above
+	 * it showed. Writing a prefix and leaving the rest at their previous content
+	 * would let the two halves repeat each other, so a render that throws, or that
+	 * produces nothing for one block, abandons the whole page and leaves every
+	 * existing entry in place for a later request to retry.
 	 *
-	 * @param array $job Queued job, as built by queue_regeneration().
+	 * The lock is released on every exit path.
+	 *
+	 * @param array $job Queued job, as built by queue_page_regeneration().
 	 */
 	protected static function regenerate_job( $job ) {
 		$cache_group = $job['cache_group'];
@@ -955,45 +1008,57 @@ class Newspack_Blocks_Caching {
 
 		// Stamped before the render, not after: see the staleness comparison in
 		// get_cached_block_data(). A cold render takes tens of seconds, and a publish
-		// during one must not be hidden by a timestamp that postdates it.
+		// during one must not be hidden by a timestamp that postdates it. One stamp
+		// for the whole page, so its entries agree on when they were made.
 		$generated_at = time();
 
 		self::$is_regenerating = true;
+		$rendered              = [];
+		$failure               = '';
 		try {
-			$fresh_html = render_block( $job['block_data'] );
-		} catch ( \Throwable $error ) {
-			if ( class_exists( 'Newspack\Logger' ) ) {
-				Newspack\Logger::log(
-					sprintf(
-						'Failed to regenerate stale block %s in group %s: %s',
-						$lock_key,
-						$cache_group,
-						$error->getMessage()
-					)
-				);
+			foreach ( $job['blocks'] as $block ) {
+				$fresh_html = render_block( $block['block_data'] );
+				if ( '' === trim( (string) $fresh_html ) ) {
+					// An empty entry reads as a cache miss and would put every later
+					// request back on the synchronous path.
+					$failure = sprintf( 'block %s rendered nothing', $block['cache_key'] );
+					break;
+				}
+				$rendered[ $block['cache_key'] ] = $fresh_html;
 			}
-			$fresh_html = '';
+		} catch ( \Throwable $error ) {
+			$failure = $error->getMessage();
 		} finally {
 			self::$is_regenerating = false;
 			$restore();
 			wp_set_current_user( $previous_user );
 		}
 
-		if ( '' === trim( (string) $fresh_html ) ) {
+		if ( '' !== $failure || count( $rendered ) !== count( $job['blocks'] ) ) {
+			if ( class_exists( 'Newspack\Logger' ) ) {
+				Newspack\Logger::log(
+					sprintf(
+						'Abandoned regeneration of %d stale block(s) in group %s: %s',
+						count( $job['blocks'] ),
+						$cache_group,
+						'' === $failure ? 'the render produced fewer entries than the page has blocks' : $failure
+					)
+				);
+			}
 			self::release_regeneration_lock( $lock_key, $cache_group );
 			return;
 		}
 
-		$cache_data = [
-			'timestamp_generated' => $generated_at,
-			'cached_content'      => $fresh_html,
-		];
-		foreach ( $job['cache_keys'] as $cache_key ) {
+		foreach ( $rendered as $cache_key => $fresh_html ) {
+			$cache_data = [
+				'timestamp_generated' => $generated_at,
+				'cached_content'      => $fresh_html,
+			];
 			wp_cache_set( $cache_key, $cache_data, $cache_group, self::get_cache_expiry() ); // phpcs:ignore WordPressVIPMinimum.Performance.LowExpiryCacheTime.CacheTimeUndetermined
 		}
 		self::release_regeneration_lock( $lock_key, $cache_group );
 
-		self::debug_log( sprintf( 'Regenerated %d cache entr(ies) in group %s', count( $job['cache_keys'] ), $cache_group ) );
+		self::debug_log( sprintf( 'Regenerated %d cache entr(ies) in group %s', count( $rendered ), $cache_group ) );
 	}
 
 	/**
@@ -1008,14 +1073,14 @@ class Newspack_Blocks_Caching {
 	 *   sibling blocks' specific posts. An Action Scheduler job has no query at all,
 	 *   so the recorded post is queried back into place.
 	 * - Per-page accumulators. $newspack_blocks_post_id collects the posts already
-	 *   shown by earlier blocks on the page; leaving it populated would make a warm
-	 *   render exclude posts for reasons that don't apply to the other pages this
-	 *   shared cache entry gets served on. $newspack_blocks_hpb_all_blocks is forced
-	 *   to an array so the inline-CSS helper short-circuits: its output is a
-	 *   stylesheet, not part of the cached markup, and at this point in the request
-	 *   it could never be printed anyway.
+	 *   shown by earlier blocks on the page. It starts clean for the job and then
+	 *   accumulates across the page's blocks as they render in order, which is what
+	 *   keeps a refreshed block from repeating the posts a block above it shows.
+	 *   $newspack_blocks_hpb_all_blocks is forced to an array so the inline-CSS
+	 *   helper short-circuits: its output is a stylesheet, not part of the cached
+	 *   markup, and at this point in the request it could never be printed anyway.
 	 *
-	 * @param array $job Queued job, as built by queue_regeneration().
+	 * @param array $job Queued job, as built by queue_page_regeneration().
 	 * @return callable Restores the previous global state when invoked.
 	 */
 	protected static function setup_regeneration_context( $job ) {
@@ -1047,7 +1112,14 @@ class Newspack_Blocks_Caching {
 			}
 		}
 
-		$newspack_blocks_post_id        = [];
+		// A clean accumulator for the job, which then carries across the page's blocks
+		// as they render in order. start_content_render_pass() raises the render depth
+		// so that a block applying the_content itself — a Homepage Posts block with
+		// showFullContent, say — counts as a nested pass and does not reset the
+		// accumulator part way through the page.
+		Newspack_Blocks::reset_deduplication();
+		Newspack_Blocks::start_content_render_pass( '' );
+
 		$newspack_blocks_hpb_all_blocks = is_array( $newspack_blocks_hpb_all_blocks ) ? $newspack_blocks_hpb_all_blocks : [];
 		if ( ! $job_post_id ) {
 			// No post to read sibling blocks from; skip that exclusion rather than
@@ -1057,6 +1129,8 @@ class Newspack_Blocks_Caching {
 
 		return function () use ( $previous, $needs_post_setup ) {
 			global $newspack_blocks_hpb_all_blocks, $newspack_blocks_post_id, $newspack_blocks_all_specific_posts_ids, $wp_query, $post;
+
+			Newspack_Blocks::end_content_render_pass( '' );
 
 			$newspack_blocks_hpb_all_blocks         = $previous['hpb_all_blocks'];
 			$newspack_blocks_post_id                = $previous['post_id'];
