@@ -7,27 +7,30 @@
  */
 import {
 	chartBar,
+	cog,
 	currencyDollar,
 	envelope,
 	formatListBullets,
 	globe,
 	help,
+	lock,
 	mapMarker,
 	megaphone,
+	page,
 	payment,
+	plugins,
 	post,
 	postDate,
 	postList,
 	rotateRight,
 	settings,
 	store,
-	tool,
 } from '@wordpress/icons';
 
 /**
  * Internal dependencies
  */
-import { ad, emailAd, gift } from '../../../../packages/icons';
+import { ad, chartReport, emailAd, gift } from '../../../../packages/icons';
 
 /**
  * Export Dashboard Icons
@@ -35,23 +38,27 @@ import { ad, emailAd, gift } from '../../../../packages/icons';
 export const icons = {
 	// WordPress
 	chartBar,
+	cog,
 	currencyDollar,
 	envelope,
 	formatListBullets,
 	globe,
 	help,
+	lock,
 	mapMarker,
 	megaphone,
+	page,
 	payment,
+	plugins,
 	post,
 	postDate,
 	postList,
 	rotateRight,
 	settings,
 	store,
-	tool,
 	// Newspack
 	ad,
+	chartReport,
 	emailAd,
 	gift,
 };

@@ -29,12 +29,12 @@ import AudienceManagementRequired, { redirectWithoutAudienceManagement, requireA
 jest.mock( '@wordpress/components', () => {
 	const React = require( 'react' );
 	return {
-		ExternalLink: ( { children, href } ) => React.createElement( 'a', { href }, children ),
+		// Spread the rest: the accessible name comes from `aria-label`, so a stub that
+		// drops it would let the link's naming regress without failing anything.
+		ExternalLink: ( { children, ...props } ) => React.createElement( 'a', props, children ),
 	};
 } );
 
-// The heading and description come from the real EmptyState, which reaches Grid by path
-// rather than through this barrel, so Grid is not stubbed here.
 jest.mock( '../../../../packages/components/src', () => {
 	const React = require( 'react' );
 	return {
@@ -89,6 +89,8 @@ describe( 'requireAudienceManagement (NPPD-1846)', () => {
 		expect( screen.queryByText( 'the real section' ) ).not.toBeInTheDocument();
 		// The action must route to the setup flow, not merely carry a label.
 		expect( screen.getByText( ACTION_LABEL ) ).toHaveAttribute( 'href', SETUP_URL );
+		// "Learn more" alone does not say what it leads to, so the accessible name carries it.
+		expect( screen.getByRole( 'link', { name: /Learn more about Audience Management/ } ) ).toBeInTheDocument();
 	} );
 
 	it( 'renders the section untouched when Audience Management is on', () => {
@@ -120,6 +122,12 @@ describe( 'requireAudienceManagement (NPPD-1846)', () => {
 		render( <Guarded /> );
 
 		expect( screen.getByText( 'Premium newsletters need accounts.' ) ).toBeInTheDocument();
+	} );
+
+	it( 'keeps the prerequisite title as a level 2 heading', () => {
+		render( <AudienceManagementRequired description={ GATES_COPY } setupUrl={ SETUP_URL } /> );
+
+		expect( screen.getByRole( 'heading', { level: 2, name: PREREQUISITE_HEADING } ) ).toBeInTheDocument();
 	} );
 
 	it( 'omits the action rather than rendering a dead link when the URL is missing', () => {

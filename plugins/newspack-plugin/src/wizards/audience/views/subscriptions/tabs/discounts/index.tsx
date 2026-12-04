@@ -10,30 +10,34 @@ import { __, _n, sprintf } from '@wordpress/i18n';
 import apiFetch from '@wordpress/api-fetch';
 import { useCallback, useEffect, useMemo, useState } from '@wordpress/element';
 import { useDispatch } from '@wordpress/data';
-import { dateI18n, getSettings as getDateSettings } from '@wordpress/date';
 import { decodeEntities } from '@wordpress/html-entities';
 import { addQueryArgs } from '@wordpress/url';
 import { filterSortAndPaginate } from '@wordpress/dataviews';
-import type { Action, Field, View } from '@wordpress/dataviews';
-import { percent } from '@wordpress/icons';
+import type { Action, View } from '@wordpress/dataviews';
+import { termCount } from '@wordpress/icons';
+import { EmptyState, Stack } from '@wordpress/ui';
 // eslint-disable-next-line @wordpress/no-unsafe-wp-apis
 import { __experimentalHStack as HStack, __experimentalVStack as VStack } from '@wordpress/components';
 
 /**
  * Internal dependencies.
  */
-import { Button, DataViews, Grid, Notice, SectionHeader, StatusIndicator, Waiting } from '../../../../../../../packages/components/src';
+import { Button, DataViews, Notice, Waiting } from '../../../../../../../packages/components/src';
 import { WIZARD_STORE_NAMESPACE } from '../../../../../../../packages/components/src/wizard/store';
 import Router from '../../../../../../../packages/components/src/proxied-imports/router';
 import { SEARCH_ENDPOINTS, WIZARD_ENDPOINT } from '../../constants';
+import { EMPTY_RULE_NAMES } from '../../types';
 import { registerTab } from '../registry';
 import { DISCOUNTS_ENDPOINT } from './constants';
-import { DEFAULT_CURRENCY, discountLabel, excludedLabel, subscriptionsLabel, targetingBaseLabel, targetingLabel } from './discount';
+import { DEFAULT_CURRENCY } from './discount';
+import { discountFields } from './fields';
 import DiscountEditor from './editor';
 import SettingsModal from './settings-modal';
 import type { DiscountRule, DiscountsPayload } from './types';
 
 import './style.scss';
+
+const FIT_COLUMNS = [ 'status' ];
 
 const { useHistory, useLocation, useRouteMatch } = Router;
 
@@ -52,6 +56,7 @@ const DEFAULT_VIEW: View = {
 function SubscriberDiscounts() {
 	const [ payload, setPayload ] = useState< DiscountsPayload >( {
 		rules: [],
+		names: EMPTY_RULE_NAMES,
 		settings: { apply_on_sale: true, apply_at_checkout: false },
 		currency: DEFAULT_CURRENCY,
 	} );
@@ -86,7 +91,9 @@ function SubscriberDiscounts() {
 		apiFetch< { id: number; name: string }[] >( {
 			path: addQueryArgs( `${ WIZARD_ENDPOINT }/${ SEARCH_ENDPOINTS.subscriptions }`, { per_page: 100 } ),
 		} )
-			.then( items => setSubscriptionOptions( items || [] ) )
+			// Decoded once here, so every name in the merged list below is in the
+			// same encoding.
+			.then( items => setSubscriptionOptions( ( items || [] ).map( item => ( { ...item, name: decodeEntities( item.name ) } ) ) ) )
 			.catch( () => setSubscriptionOptions( [] ) );
 	}, [] );
 
@@ -137,62 +144,19 @@ function SubscriberDiscounts() {
 		}
 	}, [ isLoading, editingId, editingRule, history, baseUrl ] );
 
-	const fields: Field< DiscountRule >[] = useMemo(
-		() => [
-			{
-				id: 'subscription',
-				label: __( 'Subscription', 'newspack-plugin' ),
-				enableHiding: false,
-				elements: subscriptionOptions.map( option => ( { value: option.id, label: decodeEntities( option.name ) } ) ),
-				filterBy: { operators: [ 'isAny' ] },
-				getValue: ( { item } ) => item.subscription_product_ids,
-				render: ( { item } ) => subscriptionsLabel( item.subscription_product_ids, subscriptionOptions ),
-			},
-			{
-				id: 'status',
-				label: __( 'Status', 'newspack-plugin' ),
-				elements: [
-					{ value: 'active', label: __( 'Active', 'newspack-plugin' ) },
-					{ value: 'inactive', label: __( 'Inactive', 'newspack-plugin' ) },
-				],
-				filterBy: { operators: [ 'isAny' ] },
-				getValue: ( { item } ) => ( item.active ? 'active' : 'inactive' ),
-				render: ( { item } ) => (
-					<StatusIndicator status={ item.active ? 'active' : 'draft' }>
-						{ item.active ? __( 'Active', 'newspack-plugin' ) : __( 'Inactive', 'newspack-plugin' ) }
-					</StatusIndicator>
-				),
-			},
-			{
-				id: 'discount',
-				label: __( 'Discount', 'newspack-plugin' ),
-				getValue: ( { item } ) => discountLabel( item, currency ),
-			},
-			{
-				id: 'applies_to',
-				label: __( 'Applies to', 'newspack-plugin' ),
-				getValue: ( { item } ) => targetingLabel( item ),
-				render: ( { item } ) => {
-					const excluded = excludedLabel( item );
-					if ( ! excluded ) {
-						return targetingBaseLabel( item );
-					}
-					return (
-						<span className="newspack-subscriber-discounts__applies-to">
-							{ targetingBaseLabel( item ) }
-							<span className="newspack-subscriber-discounts__applies-to-excluded">{ excluded }</span>
-						</span>
-					);
-				},
-			},
-			{
-				id: 'created_at',
-				label: __( 'Created', 'newspack-plugin' ),
-				getValue: ( { item } ) => item.created_at,
-				render: ( { item } ) => ( item.created_at ? dateI18n( getDateSettings().formats.date, item.created_at ) : '' ),
-			},
-		],
-		[ currency, subscriptionOptions ]
+	const productNames = payload.names?.products;
+	const categoryNames = payload.names?.categories;
+	const ruleSubscriptionNames = payload.names?.subscriptions;
+
+	const namedSubscriptions = useMemo( () => {
+		const byId = new Map< number, string >( subscriptionOptions.map( option => [ option.id, option.name ] ) );
+		Object.entries( ruleSubscriptionNames || {} ).forEach( ( [ id, name ] ) => byId.set( Number( id ), decodeEntities( name ) ) );
+		return [ ...byId ].map( ( [ id, name ] ) => ( { id, name } ) );
+	}, [ subscriptionOptions, ruleSubscriptionNames ] );
+
+	const fields = useMemo(
+		() => discountFields( currency, namedSubscriptions, productNames, categoryNames ),
+		[ currency, namedSubscriptions, productNames, categoryNames ]
 	);
 
 	const actions: Action< DiscountRule >[] = useMemo(
@@ -270,7 +234,19 @@ function SubscriberDiscounts() {
 					</span>
 				</>
 			),
-			actions: [ { type: 'primary', label: __( 'Add Discount', 'newspack-plugin' ), action: () => history.push( `${ baseUrl }/new` ) } ],
+			actions: [
+				{
+					type: 'secondary',
+					label: __( 'Settings', 'newspack-plugin' ),
+					action: () => setShowSettings( true ),
+				},
+				{
+					type: 'primary',
+					label: __( 'Add Discount', 'newspack-plugin' ),
+					mobileIcon: 'plus',
+					action: () => history.push( `${ baseUrl }/new` ),
+				},
+			],
 		} );
 		// `pathname` re-asserts the header after the wizard's ResetHeaderData
 		// clears it on every route change, drawer routes included.
@@ -294,31 +270,34 @@ function SubscriberDiscounts() {
 			{ error && <Notice isError noticeText={ error } /> }
 			{ showEmptyState ? (
 				<div className="newspack-subscriber-discounts__empty">
-					<Grid className="newspack-empty-state" columns={ 4 } noMargin>
-						{ /* The Grid stylesheet matches start and end as DOM attributes, so they cannot be passed as typed props. */ }
-						<VStack { ...( { start: 2, end: 4 } as React.ComponentProps< 'div' > ) } spacing={ 8 }>
-							<SectionHeader
-								className="newspack-empty-state__header"
-								icon={ percent }
-								title={ __( 'Get started with subscriber discounts', 'newspack-plugin' ) }
-								description={ __(
-									'Offer subscribers a discount on your products. Create your first rule to choose which subscription gets what off which products.',
+					<Stack direction="column" align="center">
+						<EmptyState.Root>
+							<EmptyState.Icon icon={ termCount } />
+							<EmptyState.Title>{ __( 'No discounts yet', 'newspack-plugin' ) }</EmptyState.Title>
+							<EmptyState.Description>
+								{ __(
+									'Give subscribers a discount on selected products. Each rule sets the subscriptions, the products, and the amount off.',
 									'newspack-plugin'
 								) }
-								heading={ 2 }
-								pageHeader
-								noMargin
-							/>
-							<HStack alignment="center" spacing={ 2 } wrap className="newspack-empty-state__actions">
+							</EmptyState.Description>
+							<EmptyState.Actions>
 								<Button variant="primary" onClick={ () => history.push( `${ baseUrl }/new` ) }>
 									{ __( 'Add Discount', 'newspack-plugin' ) }
 								</Button>
-							</HStack>
-						</VStack>
-					</Grid>
+							</EmptyState.Actions>
+						</EmptyState.Root>
+					</Stack>
 				</div>
 			) : (
 				<DataViews
+					fitColumns={ FIT_COLUMNS }
+					countLabel={ ( count, formatted ) =>
+						sprintf(
+							/* translators: %s: number of discounts. */
+							_n( '%s discount', '%s discounts', count, 'newspack-plugin' ),
+							formatted
+						)
+					}
 					data={ processedData }
 					fields={ fields }
 					view={ view }
@@ -328,13 +307,8 @@ function SubscriberDiscounts() {
 					defaultLayouts={ { table: {} } }
 					isLoading={ isLoading }
 					getItemId={ ( item: DiscountRule ) => item.id }
-					onClickItem={ ( item: DiscountRule ) => history.push( `${ baseUrl }/edit/${ item.id }` ) }
 					search
-					header={
-						<Button variant="secondary" size="compact" onClick={ () => setShowSettings( true ) }>
-							{ __( 'Settings', 'newspack-plugin' ) }
-						</Button>
-					}
+					inlineFilters
 				/>
 			) }
 			<DiscountEditor

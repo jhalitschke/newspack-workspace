@@ -15,11 +15,16 @@
  * content right), and every card is the shared SubscriptionCard so this screen
  * and the group detail cannot drift apart.
  *
- * Per-subscription actions (change plan, change payment method, refund/cancel,
- * reactivate) are separate workstreams and are deliberately absent from the
- * menus here rather than present-but-inert: a menu item that does nothing is
- * worse than one that is not there yet. Each card's menu carries only what works
- * today — opening the subscription itself.
+ * Each individual subscription card carries its per-status actions in the
+ * "more" menu — reactivate for an on-hold plan (charge now, send a payment
+ * link, or reactivate for free), change plan and change payment method for a
+ * live plan, refund/cancel where there is a payment to give back — and the
+ * saved cards are listed below the subscriptions with their Default/Expired
+ * state. Every mutation is awaited and followed by a profile refetch (the
+ * wizard's write convention, see data/use-group.js on the group-detail slice):
+ * the server recalculates totals and can refuse, so the response is the truth.
+ * Resubscribe is a separate workstream and stays absent rather than
+ * present-but-inert.
  */
 
 /**
@@ -29,6 +34,7 @@ import { createPortal, useEffect, useMemo, useState } from '@wordpress/element';
 import { __, _n, sprintf } from '@wordpress/i18n';
 import { useDispatch } from '@wordpress/data';
 import {
+	Snackbar,
 	__experimentalHStack as HStack, // eslint-disable-line @wordpress/no-unsafe-wp-apis
 	__experimentalVStack as VStack, // eslint-disable-line @wordpress/no-unsafe-wp-apis
 } from '@wordpress/components';
@@ -36,27 +42,47 @@ import {
 /**
  * Internal dependencies.
  */
-import { Button, Card, Divider, Grid, Notice, Router, SectionHeader, Waiting } from '../../../../packages/components/src';
+import { Button, Card, Divider, Grid, Router, SectionHeader, Waiting } from '../../../../packages/components/src';
 import './style.scss';
+import LoadFailureNotice from '../components/LoadFailureNotice';
+import { useRetryFocus } from '../use-retry-focus';
 import { WIZARD_STORE_NAMESPACE } from '../../../../packages/components/src/wizard/store';
+import { worthCollapsing } from '../../../../packages/components/src/cell-list/collapse';
 import SubscriptionCard from '../components/SubscriptionCard';
+import PaymentMethodsList, { cardLabel } from '../components/PaymentMethodsList';
+import ChangePaymentMethodFlow from '../flows/ChangePaymentMethodFlow';
+import PlanChangeFlow from '../flows/PlanChangeFlow';
+import RefundFlow from '../flows/RefundFlow';
+import ReactivateFlow from '../flows/ReactivateFlow';
 import { useSubscriber } from '../data/use-subscriber';
+import { usePaymentActions, canChangePaymentMethod } from '../data/use-payments';
+import { useSubscriptionActions } from '../data/use-subscription-actions';
 import { SHOW_AVATARS, useAvatars } from '../data/use-avatars';
 import { useWizardNode } from '../use-portals';
-import { billingText, fmtDate, orDash, scheduleRow } from '../format';
+import { billingText, fmtDate, orDash, paymentRows } from '../format';
 import { GROUP_LABEL, GROUP_LABEL_PLURAL, groupViewLabel } from '../labels';
 import { groupDetailHref, isInternalHashPath } from '../links';
 import { STATUS_LABELS, STATUS_BADGE_INTENT, statusRank, displayStatuses } from '../status';
+import { isNetworkSubscription, shouldShowPaymentMethods } from '../network';
 
 const { useParams, useLocation } = Router;
 
-// Cancelled subscriptions are folded away behind a "View more" toggle whenever
+// Cancelled subscriptions are folded away behind a "Show N more" toggle whenever
 // the reader still holds a live plan — a past cancellation next to a current
 // plan is history, not status. A fully churned reader keeps everything visible,
 // since hiding it would leave the profile looking empty. This mirrors the
 // Subscription column's rule in SubscriberList (see the SOURCE OF TRUTH note on
 // displayStatuses in status.js).
 const HIDE_CANCELLED_WHEN_LIVE = true;
+
+/**
+ * The name of whoever bought a gift, or undefined when the subscription isn't one.
+ * A buyer with no name on file reads "Unknown".
+ *
+ * @param {Object} subscription The profile subscription entry.
+ * @return {string|undefined} The buyer's name.
+ */
+const giftPayerName = subscription => ( subscription.giftedBy ? subscription.giftedBy.name || __( 'Unknown', 'newspack-plugin' ) : undefined );
 
 /**
  * Row of a two-column section: header on the left, content on the right.
@@ -106,6 +132,22 @@ const seatsSubline = group => {
  */
 const statusBadges = status => ( STATUS_LABELS[ status ] ? [ { label: STATUS_LABELS[ status ], intent: STATUS_BADGE_INTENT[ status ] } ] : [] );
 
+/**
+ * The "View subscription" item that leads a card's "more" menu: a link to the
+ * subscription's own edit screen, for the admin who wants the order behind a card.
+ *
+ * @param {string} name The subscription or group name, to qualify the link.
+ * @param {string} href The subscription's edit URL.
+ * @return {Object} An action descriptor for SubscriptionCard.
+ */
+const viewSubscriptionAction = ( name, href ) => ( {
+	key: 'view',
+	label: __( 'View subscription', 'newspack-plugin' ),
+	// translators: %s is a subscription/plan name.
+	ariaLabel: sprintf( __( 'View subscription: %s', 'newspack-plugin' ), name ),
+	href,
+} );
+
 export default function PersonProfile() {
 	const { id } = useParams();
 	const location = useLocation();
@@ -123,6 +165,47 @@ export default function PersonProfile() {
 	const backNav = isInternalHashPath( rawFrom ) ? rawFrom : '#/';
 
 	const { subscriber, loading, error, notFound, reload } = useSubscriber( id );
+
+	// A missing person counts as failed here too: that read nulls the subscriber.
+	const { retryRef, retry } = useRetryFocus( { settled: ! loading, failed: Boolean( error || ! subscriber ), reload } );
+
+	// The money flows: which modal is open (null for none), the snackbar shown
+	// after one completes, and the write calls the modals run. The snackbar's
+	// `id` makes a repeated identical message a new render (so it re-announces
+	// and its dismiss timer restarts), and `isError` styles a refusal apart from
+	// a confirmation and raises how insistently it is announced.
+	const [ modal, setModal ] = useState( null );
+	const [ snackbar, setSnackbar ] = useState( null );
+	const [ promotedCardId, setPromotedCardId ] = useState( 0 );
+	const paymentActions = usePaymentActions( id );
+	const subscriptionActions = useSubscriptionActions();
+
+	const showSnackbar = ( message, isError = false ) => setSnackbar( { message, isError, id: Date.now() } );
+
+	// Every flow ends the same way: close the modal, tell the admin what
+	// happened, and refetch the profile so the screen renders the server's
+	// truth rather than the request's intent.
+	const completeFlow = message => {
+		setModal( null );
+		showSnackbar( message );
+		reload();
+	};
+
+	// Make-default is a single non-destructive click, so it runs without a
+	// confirmation modal; a refusal (e.g. the server refusing an expired card)
+	// surfaces in the snackbar with the server's own message.
+	const makeDefault = async pm => {
+		try {
+			await paymentActions.setDefaultPaymentMethod( pm.id );
+			// The card's kebab disappears once it is the default, so name the card
+			// the list should hand focus to (see PaymentMethodsList).
+			setPromotedCardId( pm.id );
+			// translators: %s is a card label (e.g. "Visa ending in 4242").
+			completeFlow( sprintf( __( '%s is now the default payment method.', 'newspack-plugin' ), cardLabel( pm ) ) );
+		} catch ( e ) {
+			showSnackbar( e?.message || __( 'Something went wrong.', 'newspack-plugin' ), true );
+		}
+	};
 
 	// A 128px source feeds the 64px header avatar (2x for high-DPR displays),
 	// resolved through the same endpoint the lists use.
@@ -175,6 +258,10 @@ export default function PersonProfile() {
 					? // translators: %s is a date.
 					  sprintf( __( 'Subscriber since %s', 'newspack-plugin' ), fmtDate( subscriber.memberSince ) )
 					: '',
+				subscriber.signedUpOn?.name
+					? // translators: %s is the name of the network site where the reader created their account.
+					  sprintf( __( 'Signed up on %s', 'newspack-plugin' ), subscriber.signedUpOn.name )
+					: '',
 			]
 				.filter( Boolean )
 				.join( '\n' ),
@@ -198,8 +285,7 @@ export default function PersonProfile() {
 				? [
 						{ label: __( 'First subscribed', 'newspack-plugin' ), value: orDash( fmtDate( group.createdAt ) ) },
 						{ label: __( 'Billing', 'newspack-plugin' ), value: billingText( group ) },
-						{ label: __( 'Last payment', 'newspack-plugin' ), value: orDash( fmtDate( group.lastPayment ) ) },
-						scheduleRow( group ),
+						...paymentRows( group ),
 				  ]
 				: [
 						{ label: __( 'Joined', 'newspack-plugin' ), value: orDash( fmtDate( group.joinedAt ) ) },
@@ -223,10 +309,10 @@ export default function PersonProfile() {
 						badges={ statusBadges( group.status ) }
 						subline={ seatsSubline( group ) }
 						rows={ rows }
-						// No per-status "more" menu yet: the group card's title already
-						// links to the group, and the money/management actions that would
-						// fill this menu are Workstreams D/E/F. A menu whose only item
-						// duplicates the title link would just add a redundant tab stop.
+						// The title opens the group; this item opens its subscription.
+						actions={ group.editUrl ? [ viewSubscriptionAction( group.plan, group.editUrl ) ] : [] }
+						// translators: %s is a group's plan name.
+						actionsLabel={ sprintf( __( 'Subscription actions: %s', 'newspack-plugin' ), group.plan ) }
 					/>
 				),
 			};
@@ -234,6 +320,132 @@ export default function PersonProfile() {
 
 		const individualCards = ( subscriber.subscriptions || [] ).map( subscription => {
 			const name = subscription.plan || __( '(Subscription)', 'newspack-plugin' );
+
+			// A subscription another network site manages is read-only here, and this
+			// branch returns before any local menu or flow is built. Its ID belongs to
+			// the other site; the write endpoints resolve an ID against this site's own
+			// subscriptions, so a remote ID must never reach `setModal` or a request.
+			// Nothing below runs for it. The key carries the site as well as the ID:
+			// an ID is unique within a site, so a local #500 and a remote #500 coexist.
+			if ( isNetworkSubscription( subscription ) ) {
+				const { editUrl, managedOn } = subscription;
+				const cardKey = `subscription-${ managedOn.url || managedOn.name }-${ subscription.id }`;
+				// The site is named once, under the title, so the title is the plan alone.
+				const title = subscription.planName || name;
+				// Subscriptions the network recorded before it kept billing details have
+				// none, so their cards say where they are managed and nothing more.
+				const hasBilling = Number.isFinite( subscription.amount ) || Boolean( subscription.startDate );
+				return {
+					key: cardKey,
+					status: subscription.status,
+					date: subscription.startDate,
+					node: (
+						<SubscriptionCard
+							key={ cardKey }
+							title={ title }
+							titleHref={ editUrl || undefined }
+							// translators: %s is a subscription/plan name.
+							titleLabel={ editUrl ? sprintf( __( 'View subscription: %s', 'newspack-plugin' ), name ) : undefined }
+							badges={ statusBadges( subscription.status ) }
+							// translators: %s is the name of the network site that manages the subscription.
+							subline={ sprintf( __( 'Managed on %s', 'newspack-plugin' ), managedOn.name ) }
+							rows={
+								hasBilling
+									? [
+											{
+												label: __( 'First subscribed', 'newspack-plugin' ),
+												value: orDash( fmtDate( subscription.startDate ) ),
+											},
+											{ label: __( 'Billing', 'newspack-plugin' ), value: billingText( subscription ) },
+											...paymentRows( subscription ),
+									  ]
+									: []
+							}
+							// A link out, so with no URL there is nothing to put in the menu.
+							actions={
+								editUrl
+									? [
+											{
+												key: 'view',
+												// translators: %s is the name of the network site that manages the subscription.
+												label: sprintf( __( 'View on %s', 'newspack-plugin' ), managedOn.name ),
+												// translators: 1: the name of the network site that manages the subscription, 2: a subscription/plan name.
+												ariaLabel: sprintf( __( 'View on %1$s: %2$s', 'newspack-plugin' ), managedOn.name, title ),
+												href: editUrl,
+											},
+									  ]
+									: []
+							}
+							// translators: %s is a subscription/plan name.
+							actionsLabel={ sprintf( __( 'Subscription actions: %s', 'newspack-plugin' ), name ) }
+						/>
+					),
+				};
+			}
+
+			const isActive = 'active' === subscription.status;
+			const isLive = isActive || 'on-hold' === subscription.status;
+			const giftedByName = giftPayerName( subscription );
+			const menuActions = [];
+			if ( subscription.editUrl ) {
+				menuActions.push( viewSubscriptionAction( name, subscription.editUrl ) );
+			}
+			// Reactivate is offered when the server says so. `canReactivate`
+			// reflects the write endpoint's own raw-status rule — the mapped status
+			// can't be trusted here, because unknown WCS statuses map into the
+			// "on-hold" bucket the endpoint would refuse.
+			if ( subscription.canReactivate ) {
+				menuActions.push( {
+					key: 'reactivate',
+					label: __( 'Reactivate', 'newspack-plugin' ),
+					// translators: %s is a subscription/plan name.
+					ariaLabel: sprintf( __( 'Reactivate: %s', 'newspack-plugin' ), name ),
+					onClick: () => setModal( { kind: 'reactivate', subscription } ),
+				} );
+			}
+			// canChangePlan is resolved server-side with the same rule the endpoint
+			// enforces (strictly active — the wizard's "Active" badge also covers
+			// WCS pending-cancel — and no coupon/fee/shipping items), so the menu
+			// never offers a plan change the server would refuse.
+			if ( subscription.canChangePlan ) {
+				menuActions.push( {
+					key: 'plan',
+					label: __( 'Change subscription', 'newspack-plugin' ),
+					// translators: %s is a subscription/plan name.
+					ariaLabel: sprintf( __( 'Change subscription: %s', 'newspack-plugin' ), name ),
+					onClick: () => setModal( { kind: 'plan', subscription } ),
+				} );
+			}
+			// Offered only when the subscription charges a resolvable saved card
+			// and there is another usable card to switch to. Never on a gift: the
+			// saved cards listed here are the recipient's, but the card the gift
+			// charges belongs to the person who bought it.
+			if ( isLive && ! subscription.giftedBy && canChangePaymentMethod( subscription, subscriber.paymentMethods ) ) {
+				menuActions.push( {
+					key: 'payment',
+					label: __( 'Change payment method', 'newspack-plugin' ),
+					// translators: %s is a subscription/plan name.
+					ariaLabel: sprintf( __( 'Change payment method: %s', 'newspack-plugin' ), name ),
+					onClick: () => setModal( { kind: 'payment', subscription } ),
+				} );
+			}
+			// The refund choice is offered only when there is actually money to give
+			// back (the server's refundableAmount); on hold, free, or fully
+			// refunded, the action is a plain cancel — same rule RefundFlow applies.
+			if ( isLive ) {
+				const refundable = isActive && !! subscription.refundableAmount;
+				menuActions.push( {
+					key: 'refund',
+					label: refundable ? __( 'Refund or cancel', 'newspack-plugin' ) : __( 'Cancel', 'newspack-plugin' ),
+					ariaLabel: refundable
+						? // translators: %s is a subscription/plan name.
+						  sprintf( __( 'Refund or cancel: %s', 'newspack-plugin' ), name )
+						: // translators: %s is a subscription/plan name.
+						  sprintf( __( 'Cancel: %s', 'newspack-plugin' ), name ),
+					isDestructive: true,
+					onClick: () => setModal( { kind: 'refund', subscription } ),
+				} );
+			}
 			return {
 				key: `subscription-${ subscription.id }`,
 				status: subscription.status,
@@ -249,12 +461,23 @@ export default function PersonProfile() {
 						rows={ [
 							{ label: __( 'First subscribed', 'newspack-plugin' ), value: orDash( fmtDate( subscription.startDate ) ) },
 							{ label: __( 'Billing', 'newspack-plugin' ), value: billingText( subscription ) },
-							{ label: __( 'Last payment', 'newspack-plugin' ), value: orDash( fmtDate( subscription.lastPayment ) ) },
-							scheduleRow( subscription ),
+							...paymentRows( subscription ),
+							...( subscription.giftedBy
+								? [
+										{
+											label: __( 'Gifted by', 'newspack-plugin' ),
+											value: subscription.giftedBy.editUrl ? (
+												<a href={ subscription.giftedBy.editUrl }>{ giftedByName }</a>
+											) : (
+												giftedByName
+											),
+										},
+								  ]
+								: [] ),
 						] }
-						// No per-status "more" menu yet: the card title already links to
-						// the subscription's edit screen, and change-plan / payment /
-						// refund / reactivate are Workstreams D and E.
+						actions={ menuActions }
+						// translators: %s is a subscription/plan name.
+						actionsLabel={ sprintf( __( 'Subscription actions: %s', 'newspack-plugin' ), name ) }
 					/>
 				),
 			};
@@ -266,7 +489,8 @@ export default function PersonProfile() {
 	}, [ subscriber ] );
 
 	const liveCards = useMemo( () => cards.filter( card => 'cancelled' !== card.status ), [ cards ] );
-	const collapsedCards = HIDE_CANCELLED_WHEN_LIVE && liveCards.length > 0 ? liveCards : cards;
+	const foldCancelled = HIDE_CANCELLED_WHEN_LIVE && liveCards.length > 0 && worthCollapsing( cards.length - liveCards.length );
+	const collapsedCards = foldCancelled ? liveCards : cards;
 	const hiddenCount = cards.length - collapsedCards.length;
 	const visibleCards = showCancelled ? cards : collapsedCards;
 
@@ -281,24 +505,39 @@ export default function PersonProfile() {
 	// A person who does not exist is a dead end, so it gets a plain statement and
 	// a way back — not a Retry button that can never succeed.
 	if ( notFound ) {
+		const message = __( 'This subscriber could not be found. They may have been deleted.', 'newspack-plugin' );
 		return (
-			<Notice isError noticeText={ __( 'This subscriber could not be found. They may have been deleted.', 'newspack-plugin' ) }>
-				<Button variant="link" href={ backNav }>
-					{ __( 'Back to the list', 'newspack-plugin' ) }
-				</Button>
-			</Notice>
+			<LoadFailureNotice
+				message={ message }
+				action={
+					<Button variant="link" ref={ retryRef } href={ backNav }>
+						{ __( 'Back to the list', 'newspack-plugin' ) }
+					</Button>
+				}
+			/>
 		);
 	}
 
 	// A failed read must not read as "this person has no subscriptions".
 	if ( error || ! subscriber ) {
+		// An empty read reports no error, so there is no server detail to quote.
+		let message = __( 'This subscriber could not be loaded.', 'newspack-plugin' );
+		if ( error ) {
+			message = sprintf(
+				/* translators: %s is an error message. */
+				__( 'Could not load this subscriber: %s', 'newspack-plugin' ),
+				error
+			);
+		}
 		return (
-			// translators: %s is an error message.
-			<Notice isError noticeText={ sprintf( __( 'Could not load this subscriber: %s', 'newspack-plugin' ), error ) }>
-				<Button variant="link" onClick={ reload }>
-					{ __( 'Retry', 'newspack-plugin' ) }
-				</Button>
-			</Notice>
+			<LoadFailureNotice
+				message={ message }
+				action={
+					<Button variant="link" ref={ retryRef } onClick={ retry }>
+						{ __( 'Retry', 'newspack-plugin' ) }
+					</Button>
+				}
+			/>
 		);
 	}
 
@@ -312,7 +551,7 @@ export default function PersonProfile() {
 					headerNode
 				) }
 
-			<Row title={ __( 'Subscriptions', 'newspack-plugin' ) } showDivider={ false }>
+			<Row title={ __( 'Subscriptions', 'newspack-plugin' ) }>
 				<VStack spacing={ 4 }>
 					{ 0 === cards.length && (
 						<Card __experimentalCoreCard className="newspack-subscribers__card">
@@ -327,9 +566,9 @@ export default function PersonProfile() {
 								onClick={ () => setShowCancelled( value => ! value ) }
 								aria-expanded={ showCancelled }
 								// When collapsed, the accessible name extends the visible
-								// "View N more" with what it reveals (WCAG 2.5.3 wants the
+								// "Show N more" with what it reveals (WCAG 2.5.3 wants the
 								// visible label to be a substring of the accessible name).
-								// When expanded, the visible "View less" is unambiguous on
+								// When expanded, the visible "Show less" is unambiguous on
 								// its own, so no override — the visible text is the name.
 								aria-label={
 									showCancelled
@@ -337,8 +576,8 @@ export default function PersonProfile() {
 										: sprintf(
 												// translators: %d is the number of hidden cancelled subscriptions.
 												_n(
-													'View %d more cancelled subscription',
-													'View %d more cancelled subscriptions',
+													'Show %d more cancelled subscription',
+													'Show %d more cancelled subscriptions',
 													hiddenCount,
 													'newspack-plugin'
 												),
@@ -347,14 +586,88 @@ export default function PersonProfile() {
 								}
 							>
 								{ showCancelled
-									? __( 'View less', 'newspack-plugin' )
-									: // translators: %d is the number of hidden cancelled subscriptions.
-									  sprintf( __( 'View %d more', 'newspack-plugin' ), hiddenCount ) }
+									? __( 'Show less', 'newspack-plugin' )
+									: sprintf(
+											// translators: %d is the number of hidden cancelled subscriptions.
+											_n( 'Show %d more', 'Show %d more', hiddenCount, 'newspack-plugin' ),
+											hiddenCount
+									  ) }
 							</Button>
 						</HStack>
 					) }
 				</VStack>
 			</Row>
+
+			{ shouldShowPaymentMethods( subscriber ) && (
+				<Row
+					title={ __( 'Payment methods', 'newspack-plugin' ) }
+					description={ __(
+						'The cards on file for this subscriber. Each subscription charges the card set on it; the default applies to new purchases.',
+						'newspack-plugin'
+					) }
+					showDivider={ false }
+				>
+					<PaymentMethodsList
+						paymentMethods={ subscriber.paymentMethods || [] }
+						onMakeDefault={ makeDefault }
+						focusCardId={ promotedCardId }
+					/>
+				</Row>
+			) }
+
+			{ 'payment' === modal?.kind && (
+				<ChangePaymentMethodFlow
+					subscription={ modal.subscription }
+					paymentMethods={ subscriber.paymentMethods || [] }
+					actions={ paymentActions }
+					onClose={ () => setModal( null ) }
+					onDone={ completeFlow }
+				/>
+			) }
+			{ 'plan' === modal?.kind && (
+				<PlanChangeFlow
+					subscription={ modal.subscription }
+					actions={ paymentActions }
+					onClose={ () => setModal( null ) }
+					onDone={ completeFlow }
+				/>
+			) }
+			{ 'refund' === modal?.kind && (
+				<RefundFlow
+					subscription={ modal.subscription }
+					subscriberName={ subscriber.name }
+					// A gift's refund goes back to whoever bought it, not to the reader;
+					// passing a payer switches RefundFlow to the gift wording.
+					payerName={ giftPayerName( modal.subscription ) }
+					actions={ paymentActions }
+					onClose={ () => setModal( null ) }
+					onDone={ completeFlow }
+				/>
+			) }
+			{ 'reactivate' === modal?.kind && (
+				<ReactivateFlow
+					subscription={ modal.subscription }
+					// The payment link goes to the subscription's billing email, which
+					// for a gift is the purchaser's, not the reader's. With none on
+					// file the server sends nothing, so there's no address to name.
+					email={ modal.subscription.billingEmail }
+					// The same buyer RefundFlow names: a gift's payment link is theirs.
+					payerName={ giftPayerName( modal.subscription ) }
+					actions={ subscriptionActions }
+					onClose={ () => setModal( null ) }
+					onDone={ completeFlow }
+				/>
+			) }
+
+			{ snackbar && (
+				<div className={ `newspack-subscribers__snackbar${ snackbar.isError ? ' newspack-subscribers__snackbar--error' : '' }` }>
+					{ /* A refusal is announced assertively: it interrupts, because the
+					     admin's action did not happen and the message self-dismisses. */ }
+					<Snackbar key={ snackbar.id } politeness={ snackbar.isError ? 'assertive' : 'polite' } onRemove={ () => setSnackbar( null ) }>
+						{ snackbar.message }
+					</Snackbar>
+				</div>
+			) }
 		</div>
 	);
 }

@@ -7,13 +7,14 @@
  * `useAllAdvertisers`).
  */
 
-import { Button, __experimentalHStack as HStack, Spinner } from '@wordpress/components'; // eslint-disable-line @wordpress/no-unsafe-wp-apis
-import { DataViews } from '@wordpress/dataviews/wp';
+import { Button } from '@wordpress/components';
 import { useCallback, useMemo, useState } from '@wordpress/element';
-import { __ } from '@wordpress/i18n';
+import { __, _n, sprintf } from '@wordpress/i18n';
 import { store } from '@wordpress/icons';
+import { EmptyState, Stack } from '@wordpress/ui';
 
-import { EmptyState } from 'newspack-components';
+import { DataViews } from 'newspack-components';
+import LoadingState from '../../components/loading-state';
 import HeaderCount from '../../components/header-count';
 import ItemsPerPage from '../../components/items-per-page';
 import { EMPTY_STATE_CLASS, getEmptyStateHeading } from '../../constants';
@@ -24,7 +25,7 @@ import AdvertiserModal from './modal';
 import useAdvertisersData from './use-advertisers-data';
 import useAllAdvertisers from './use-all-advertisers';
 import { getInitialView } from './initial-filters';
-import { getFields } from './fields';
+import { FIELD_IDS, getFields } from './fields';
 import { getActions } from './actions';
 
 const DEFAULT_VIEW = {
@@ -35,18 +36,28 @@ const DEFAULT_VIEW = {
 	search: '',
 	filters: [],
 	titleField: 'name',
-	fields: [ 'description', 'slug', 'count' ],
-	...getInitialView(),
+	descriptionField: 'description',
+	fields: [ 'slug', 'count' ],
 };
 
 const DEFAULT_LAYOUTS = { table: {} };
+
+const FIT_COLUMNS = [ 'count' ];
+
+const PERSIST_OPTIONS = {
+	fieldIds: FIELD_IDS,
+	layoutTypes: Object.keys( DEFAULT_LAYOUTS ),
+	urlPatch: getInitialView(),
+	// A view saved while the description had its own column would show it twice.
+	normalize: view => ( { ...view, fields: ( view.fields || [] ).filter( field => field !== 'description' ) } ),
+};
 
 // Suppress the built-in ViewConfig per-page control — the custom
 // `ItemsPerPage` renders in its place inside the View options popover.
 const DATAVIEWS_CONFIG = { perPageSizes: [] };
 
 export default function AdvertisersListScreen() {
-	const [ view, setView ] = usePersistedView( 'advertisers-list', DEFAULT_VIEW );
+	const [ view, setView ] = usePersistedView( 'advertisers-list', DEFAULT_VIEW, PERSIST_OPTIONS );
 	const [ modalState, setModalState ] = useState( null ); // null | { mode: 'add' | 'edit', advertiser?: Object }
 	// Single mutation trigger shared by every write path (Modal save,
 	// per-row Delete, bulk Delete). Bumping it refetches both the
@@ -56,7 +67,7 @@ export default function AdvertisersListScreen() {
 	// created one appears immediately on the next modal open.
 	const [ mutationKey, setMutationKey ] = useState( 0 );
 
-	const { data, paginationInfo, isLoading, hasResolved, hasLoadedOnce, progress } = useAdvertisersData( view, mutationKey );
+	const { data, paginationInfo, isLoading, hasResolved, hasLoadedOnce } = useAdvertisersData( view, mutationKey );
 	const allAdvertisers = useAllAdvertisers( mutationKey );
 
 	// `setModalState` (a `useState` setter) is itself stable, but wrapping
@@ -75,6 +86,7 @@ export default function AdvertisersListScreen() {
 	// `trashCount` is omitted, not forgotten: advertisers are terms and have no trash.
 	// Passing the `null` `useAdvertisersData` hands back would block this empty state.
 	const isStrictEmpty = isStrictlyEmpty( { hasLoadedOnce, isLoading, paginationInfo, view } );
+	const HeadingTag = getEmptyStateHeading() === 1 ? 'h1' : 'h2';
 
 	useHeaderActions(
 		useMemo(
@@ -93,36 +105,38 @@ export default function AdvertisersListScreen() {
 	);
 
 	if ( ! hasResolved ) {
-		return (
-			<HStack className="newspack-newsletters-admin__loading" justify="center">
-				<Spinner />
-			</HStack>
-		);
+		return <LoadingState label={ __( 'Fetching advertisers…', 'newspack-newsletters' ) } />;
 	}
 
 	return (
 		<>
 			<HeaderCount count={ paginationInfo.totalItems } />
 			{ isStrictEmpty ? (
-				<EmptyState.Root className={ EMPTY_STATE_CLASS }>
-					<EmptyState.Header
-						icon={ store }
-						heading={ getEmptyStateHeading() }
-						title={ __( 'Get started with advertisers', 'newspack-newsletters' ) }
-						description={ __(
-							'Group ads by the advertiser they belong to so you can track and report on each one separately.',
-							'newspack-newsletters'
-						) }
-					/>
-					<EmptyState.Actions>
-						<Button variant="primary" onClick={ openAdd }>
-							{ __( 'Add Advertiser', 'newspack-newsletters' ) }
-						</Button>
-					</EmptyState.Actions>
-				</EmptyState.Root>
+				<Stack direction="column" align="center">
+					<EmptyState.Root className={ EMPTY_STATE_CLASS }>
+						<EmptyState.Icon icon={ store } />
+						<EmptyState.Title render={ <HeadingTag /> }>{ __( 'No advertisers yet', 'newspack-newsletters' ) }</EmptyState.Title>
+						<EmptyState.Description>
+							{ __( 'Add the businesses that buy ad space, then keep each advertiser’s ads together.', 'newspack-newsletters' ) }
+						</EmptyState.Description>
+						<EmptyState.Actions>
+							<Button variant="primary" onClick={ openAdd }>
+								{ __( 'Add Advertiser', 'newspack-newsletters' ) }
+							</Button>
+						</EmptyState.Actions>
+					</EmptyState.Root>
+				</Stack>
 			) : (
 				<DataViews
+					countLabel={ ( count, formatted ) =>
+						sprintf(
+							/* translators: %s: number of advertisers. */
+							_n( '%s advertiser', '%s advertisers', count, 'newspack-newsletters' ),
+							formatted
+						)
+					}
 					className="newspack-newsletters-list newspack-newsletters-advertisers-list"
+					fitColumns={ FIT_COLUMNS }
 					data={ data }
 					fields={ fields }
 					view={ view }
@@ -132,14 +146,10 @@ export default function AdvertisersListScreen() {
 					defaultLayouts={ DEFAULT_LAYOUTS }
 					isLoading={ isLoading }
 					getItemId={ item => String( item.id ) }
-					search
 					config={ DATAVIEWS_CONFIG }
+					inlineFilters
 					header={
-						<ItemsPerPage
-							value={ view.perPage }
-							progress={ progress }
-							onChange={ perPage => setView( current => ( { ...current, perPage, page: 1 } ) ) }
-						/>
+						<ItemsPerPage value={ view.perPage } onChange={ perPage => setView( current => ( { ...current, perPage, page: 1 } ) ) } />
 					}
 				/>
 			) }

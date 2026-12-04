@@ -16,6 +16,17 @@ defined( 'ABSPATH' ) || exit;
  */
 final class Modal_Checkout {
 	/**
+	 * Whether the current request is a validation-only checkout that process_checkout_action()
+	 * accepted. Set true only alongside the woocommerce_checkout_update_totals write, which is
+	 * what stops process_checkout() from creating an order — that coupling is the guarantee, not
+	 * the nonce, which is only a CSRF check. Request-scoped on purpose: the filters that consult
+	 * it run on every checkout request, so the request flag on its own is never enough.
+	 *
+	 * @var bool
+	 */
+	private static $is_validation_only_request = false;
+
+	/**
 	 * Checkout registration flag.
 	 *
 	 * @var string
@@ -49,6 +60,30 @@ final class Modal_Checkout {
 	];
 
 	/**
+	 * Cart item keys carrying the contextual prompt source a donation or
+	 * purchase started from: which story, placement and test condition.
+	 * Shared by `PRESERVED_CART_ITEM_KEYS`, `pass_url_param_on_redirect()`,
+	 * and `Checkout_Data`, so the three stay in lockstep.
+	 *
+	 * @var string[]
+	 */
+	const CONTEXTUAL_PROMPT_KEYS = [
+		'contextual_prompt_post_id',
+		'contextual_prompt_placement',
+		'contextual_prompt_condition',
+	];
+
+	/**
+	 * Order meta key marking an order as placed through the modal checkout.
+	 *
+	 * Modal origin is otherwise only knowable from the request that creates the
+	 * order, and a wallet request can arrive with its referer query stripped,
+	 * while payment can complete in a later request with no modal signal at
+	 * all. Tracking and the thank-you redirect read this marker instead.
+	 */
+	const ORDER_META_KEY = '_newspack_modal_checkout';
+
+	/**
 	 * Cart item keys the in-modal quantity form carries over when it re-adds the
 	 * product at a new quantity.
 	 *
@@ -67,6 +102,8 @@ final class Modal_Checkout {
 		'gate_post_id',
 		'newspack_popup_id',
 		'prompt_title',
+		'newspack_modal_checkout_url',
+		...self::CONTEXTUAL_PROMPT_KEYS,
 	];
 
 	/**
@@ -92,6 +129,14 @@ final class Modal_Checkout {
 	 * @var boolean
 	 */
 	private static $has_modal = false;
+
+	/**
+	 * Block markup synthesized from URL trigger params, echoed (hidden) in the
+	 * footer. Empty when the request carries no valid trigger.
+	 *
+	 * @var string
+	 */
+	private static $url_triggered_block_html = '';
 
 	/**
 	 * Products that are being rendered a checkout modal for.
@@ -201,10 +246,14 @@ final class Modal_Checkout {
 		add_action( 'wp_ajax_abandon_modal_checkout', [ __CLASS__, 'process_abandon_checkout' ] );
 		add_action( 'wp_ajax_nopriv_abandon_modal_checkout', [ __CLASS__, 'process_abandon_checkout' ] );
 		add_action( 'wp_loaded', [ __CLASS__, 'process_checkout_action' ], 21 );
+		add_action( 'woocommerce_checkout_create_order_line_item', [ __CLASS__, 'mark_order' ], 10, 4 );
+		// Donations are added to the cart by newspack-plugin, through this filter.
+		add_filter( 'newspack_donations_cart_item_data', [ __CLASS__, 'amend_cart_item_data' ] );
 
 		add_filter( 'wp_redirect', [ __CLASS__, 'pass_url_param_on_redirect' ] );
 		add_filter( 'woocommerce_cart_product_cannot_be_purchased_message', [ __CLASS__, 'woocommerce_cart_product_cannot_be_purchased_message' ], 10, 2 );
 		add_filter( 'woocommerce_add_error', [ __CLASS__, 'hide_expiry_message_shop_link' ] );
+		add_action( 'wp', [ __CLASS__, 'maybe_setup_url_triggered_checkout' ], 11 );
 		add_action( 'wp_footer', [ __CLASS__, 'render_modal_markup' ], 100 );
 		add_action( 'wp_footer', [ __CLASS__, 'render_variation_selection' ], 100 );
 		add_action( 'wp_enqueue_scripts', [ __CLASS__, 'enqueue_scripts' ] );
@@ -263,6 +312,8 @@ final class Modal_Checkout {
 		add_filter( 'jetpack_active_modules', [ __CLASS__, 'jetpack_active_modules' ] );
 		add_filter( 'woocommerce_checkout_update_order_review_expired', [ __CLASS__, 'is_not_modal_checkout_filter' ] );
 		add_filter( 'woocommerce_checkout_registration_enabled', [ __CLASS__, 'is_modal_checkout_filter' ] );
+		add_filter( 'wc_stripe_express_checkout_params', [ __CLASS__, 'set_express_checkout_button_radius' ] );
+		add_filter( 'wcpay_express_checkout_js_params', [ __CLASS__, 'set_express_checkout_button_radius' ] );
 
 		// Make the current cart price available to the JavaScript.
 		add_action( 'wp_ajax_get_cart_total', [ __CLASS__, 'get_cart_total_js' ] );
@@ -306,6 +357,96 @@ final class Modal_Checkout {
 			$cart_item_data['newspack_modal_checkout_url'] = \home_url( \add_query_arg( null, null ) );
 		}
 		return $cart_item_data;
+	}
+
+	/**
+	 * Mark an order as placed through the modal checkout while WooCommerce
+	 * builds its line items, which the classic and the Store API checkout both
+	 * do.
+	 *
+	 * The cart stamp outlives the request that added the item, so it marks a
+	 * wallet order whose referer query was stripped. The request check covers
+	 * modal checkouts whose cart was filled without the stamp. WooCommerce saves
+	 * the order after its line items, so the meta is only set here.
+	 *
+	 * The decision covers the whole cart, and an order with nothing modal left
+	 * loses its marker. The Store API reuses a draft order from an earlier
+	 * submission (`DraftOrderTrait::is_valid_draft_order()`) and, when the cart
+	 * has changed since, rebuilds its line items from the current cart
+	 * (`OrderController::update_line_items_from_cart()`), which may no longer
+	 * hold anything from the modal.
+	 *
+	 * WooCommerce Subscriptions builds a new subscription's line items through
+	 * the same hook and from the same cart. The subscription is left unmarked:
+	 * the marker records a purchase, and renewal and resubscribe orders take
+	 * their meta from the subscription.
+	 *
+	 * @param \WC_Order_Item_Product $item          Order line item.
+	 * @param string                 $cart_item_key Cart item key.
+	 * @param array                  $values        Cart item data.
+	 * @param \WC_Order              $order         Order being built.
+	 */
+	public static function mark_order( $item, $cart_item_key, $values, $order ) {
+		if ( ! is_a( $order, 'WC_Order' ) || is_a( $order, 'WC_Subscription' ) ) {
+			return;
+		}
+		if ( ! empty( $values['newspack_modal_checkout_url'] ) || self::is_modal_checkout_origin() || self::cart_has_modal_checkout_stamp() ) {
+			$order->update_meta_data( self::ORDER_META_KEY, 1 );
+		} else {
+			$order->delete_meta_data( self::ORDER_META_KEY );
+		}
+	}
+
+	/**
+	 * Whether any item in the current cart carries the modal stamp.
+	 *
+	 * @return bool
+	 */
+	private static function cart_has_modal_checkout_stamp() {
+		if ( ! function_exists( 'WC' ) || ! \WC()->cart ) {
+			return false;
+		}
+		foreach ( \WC()->cart->get_cart() as $cart_item ) {
+			if ( ! empty( $cart_item['newspack_modal_checkout_url'] ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Carry an existing cart item's modal stamp into the data it is re-added
+	 * with.
+	 *
+	 * The in-modal price change empties the cart and re-adds the item, and its
+	 * request carries no modal signal, so amend_cart_item_data() cannot stamp
+	 * the new item. Without this, a reader who changes the amount and then pays
+	 * by wallet under a strict Referrer-Policy is not recognized as modal.
+	 *
+	 * @param array $cart_item_data Data the item is about to be re-added with.
+	 * @param array $cart_item      The cart item being replaced.
+	 *
+	 * @return array
+	 */
+	public static function carry_modal_checkout_stamp( $cart_item_data, $cart_item ) {
+		if ( ! empty( $cart_item['newspack_modal_checkout_url'] ) ) {
+			$cart_item_data['newspack_modal_checkout_url'] = $cart_item['newspack_modal_checkout_url'];
+		}
+		return $cart_item_data;
+	}
+
+	/**
+	 * Whether an order was placed through the modal checkout.
+	 *
+	 * The marker can be set from a client-controlled referer, so this gates
+	 * analytics and presentation decisions only — never authorization.
+	 *
+	 * @param mixed $order Order object; anything else is not a modal order.
+	 *
+	 * @return bool
+	 */
+	public static function is_modal_checkout_order( $order ) {
+		return is_a( $order, 'WC_Order' ) && (bool) $order->get_meta( self::ORDER_META_KEY );
 	}
 
 	/**
@@ -397,8 +538,13 @@ final class Modal_Checkout {
 		// rely on this checkout nonce requried by process checkout.
 		$_REQUEST['woocommerce-process-checkout-nonce'] = wp_create_nonce( 'woocommerce-process_checkout' );
 
-		// If this is a validation-only request, set the flag that tells process_checkout() to only validate the order.
+		// Accept the validation-only flag here, coupled with the update-totals write
+		// in the same branch. That write is what actually stops process_checkout()
+		// from creating an order, so the flag must never be true without it. Setting
+		// it before the WOOCOMMERCE_CHECKOUT early return above would let the two
+		// diverge on a request where WooCommerce has already defined the constant.
 		if ( isset( $_POST['is_validation_only'] ) ) {
+			self::$is_validation_only_request              = true;
 			$_POST['woocommerce_checkout_update_totals'] = '1';
 		}
 
@@ -493,6 +639,7 @@ final class Modal_Checkout {
 		}
 
 		$params = array_merge( $params, compact( 'after_success_behavior', 'after_success_url', 'after_success_button_label', 'after_success_token' ) );
+		$params = self::merge_request_utm_params( $params );
 
 		if ( function_exists( 'wpcom_vip_url_to_postid' ) ) {
 			$referer_post_id = wpcom_vip_url_to_postid( $referer );
@@ -573,11 +720,14 @@ final class Modal_Checkout {
 		}
 
 		// Pass through UTM and after_success params so they can be forwarded to the WooCommerce checkout flow.
+		// Values are encoded here because add_query_arg() does not encode them:
+		// an ampersand or space in a campaign name would otherwise split into a
+		// stray param or be dropped by the redirect sanitizer.
 		foreach ( $params as $param => $value ) {
 			if ( 'utm' === substr( $param, 0, 3 ) || 'after_success' === substr( $param, 0, 13 ) ) {
 				if ( ! empty( $value ) ) {
 					$param                = sanitize_text_field( $param );
-					$query_args[ $param ] = sanitize_text_field( $value );
+					$query_args[ $param ] = rawurlencode( sanitize_text_field( $value ) );
 				}
 			}
 		}
@@ -628,6 +778,215 @@ final class Modal_Checkout {
 			\wp_safe_redirect( $checkout_url );
 			exit;
 		}
+	}
+
+	/**
+	 * Merge utm_* parameters from the current request into a params array.
+	 *
+	 * The modal form's own submission is what carries a promo link's values here:
+	 * appendUtmFields() in modal.js copies the landing page's utm params onto the
+	 * form as hidden fields before it GET-submits into the checkout iframe, so
+	 * they arrive in this request's $_GET rather than depending on the referer.
+	 * Request params win over referer params.
+	 *
+	 * @param array $params Params parsed from the referer query string.
+	 * @return array Params with the request's utm_* params merged in.
+	 */
+	public static function merge_request_utm_params( $params ) {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		foreach ( wp_unslash( $_GET ) as $key => $value ) {
+			if ( 'utm' === substr( $key, 0, 3 ) && is_string( $value ) && '' !== $value ) {
+				$params[ sanitize_text_field( $key ) ] = sanitize_text_field( $value );
+			}
+		}
+		return $params;
+	}
+
+	/**
+	 * Serve a `?checkout=1&type=…` trigger on any front-end URL by rendering the
+	 * block it needs into the footer (hidden), so no page has to carry one.
+	 * Rendering the real block brings everything the trigger relies on: the form
+	 * it submits, the variation/tiers picker modals, and the modal assets. A page
+	 * that does carry a matching block still wins — its form comes first in DOM
+	 * order, so block-level context such as a coupon keeps applying.
+	 *
+	 * Runs on `wp` so the render-time asset enqueues land in the normal queue.
+	 */
+	public static function maybe_setup_url_triggered_checkout() {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended
+		// The trigger-param test is the cheapest and most selective guard, so it
+		// runs first: nearly all traffic carries no trigger, and is_checkout()
+		// below is the one call here that touches WooCommerce page-type state
+		// and its filters.
+		if ( ! isset( $_GET['checkout'] ) || ! isset( $_GET['type'] ) || ! is_string( $_GET['type'] ) ) {
+			return;
+		}
+		if ( is_admin() || wp_doing_ajax() || is_feed() || ( function_exists( 'is_checkout' ) && is_checkout() ) ) {
+			return;
+		}
+		if ( ! function_exists( 'wc_get_product' ) ) {
+			return;
+		}
+		$type = sanitize_text_field( wp_unslash( $_GET['type'] ) );
+		if ( 'donate' === $type ) {
+			// The trigger script only fires when layout, frequency and amount are
+			// all present, so a request missing any of them would render a form
+			// nothing ever submits. Donations must also be on the WooCommerce
+			// platform for the block to produce a servable form.
+			if ( empty( $_GET['layout'] ) || empty( $_GET['frequency'] ) || empty( $_GET['amount'] ) ) {
+				return;
+			}
+			if ( ! method_exists( '\Newspack\Donations', 'is_platform_wc' ) || ! \Newspack\Donations::is_platform_wc() ) {
+				return;
+			}
+			// Defaults resolve to the site's donation settings, which is what the
+			// generator derived its frequency/amount options from.
+			self::$url_triggered_block_html = do_blocks( '<!-- wp:newspack-blocks/donate /-->' );
+		} elseif ( 'checkout_button' === $type ) {
+			$attrs = self::build_url_triggered_button_attrs_from_request();
+			if ( empty( $attrs ) ) {
+				return;
+			}
+			self::$url_triggered_block_html = do_blocks( '<!-- wp:newspack-blocks/checkout-button ' . serialize_block_attributes( $attrs ) . ' /-->' );
+		} else {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( '' !== self::$url_triggered_block_html ) {
+			add_action( 'wp_footer', [ __CLASS__, 'render_url_triggered_block' ], 1 );
+		}
+	}
+
+	/**
+	 * Resolve checkout button attributes from the current request, validating the
+	 * product and variation. Returns [] when the request can't be served.
+	 *
+	 * Reads $_GET rather than filter_input(): the guard in
+	 * maybe_setup_url_triggered_checkout() tests $_GET, and filter_input()
+	 * consults PHP's request snapshot instead — anything that adjusts the
+	 * superglobal after parsing (a test, a mu-plugin rewriting the query) would
+	 * pass the guard and read back empty.
+	 *
+	 * @return array Block attributes.
+	 */
+	public static function build_url_triggered_button_attrs_from_request() {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended
+		$product_id   = isset( $_GET['product_id'] ) && is_scalar( $_GET['product_id'] ) ? absint( $_GET['product_id'] ) : 0;
+		$variation_id = isset( $_GET['variation_id'] ) && is_scalar( $_GET['variation_id'] ) ? absint( $_GET['variation_id'] ) : 0;
+		if ( ! $product_id ) {
+			return [];
+		}
+		$product = wc_get_product( $product_id );
+		if ( ! $product || 'publish' !== $product->get_status() ) {
+			return [];
+		}
+		if ( $variation_id ) {
+			$variation = wc_get_product( $variation_id );
+			if ( ! $variation || $variation->get_parent_id() !== $product_id || 'publish' !== $variation->get_status() ) {
+				return [];
+			}
+		}
+		// The coupon and label are non-HTML text values: sanitize_text_field()
+		// keeps their raw characters, where an entity-encoding filter would break
+		// the coupon's title lookup and show readers an encoded label. Escaping
+		// happens at output (view.php / the thank-you template). The destination
+		// is a URL: esc_url_raw() keeps its query intact and drops disallowed
+		// schemes before sanitize_after_success_url() validates the host.
+		$coupon       = isset( $_GET['coupon'] ) && is_string( $_GET['coupon'] ) ? sanitize_text_field( wp_unslash( $_GET['coupon'] ) ) : '';
+		$button_label = isset( $_GET['after_success_button_label'] ) && is_string( $_GET['after_success_button_label'] ) ? sanitize_text_field( wp_unslash( $_GET['after_success_button_label'] ) ) : '';
+		$behavior     = isset( $_GET['after_success_behavior'] ) && is_string( $_GET['after_success_behavior'] ) ? sanitize_text_field( wp_unslash( $_GET['after_success_behavior'] ) ) : '';
+		$after_url    = isset( $_GET['after_success_url'] ) && is_string( $_GET['after_success_url'] ) ? esc_url_raw( wp_unslash( $_GET['after_success_url'] ) ) : '';
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		return self::build_url_triggered_button_attrs(
+			$product->get_type(),
+			$product_id,
+			$variation_id,
+			$coupon,
+			[
+				'behavior'     => $behavior,
+				'url'          => $after_url,
+				'button_label' => $button_label,
+			]
+		);
+	}
+
+	/**
+	 * Block attributes serving a URL trigger for the given product shape.
+	 *
+	 * Mirrors what the block editor stores: a variable product carries
+	 * `is_variable` with the parent as `product` and any lock as `variation`
+	 * (view.php collapses the pair onto the variation), while grouped parents
+	 * and specific products are `product` alone. A variation lock on a
+	 * non-variable product has no serving form, so it is rejected.
+	 *
+	 * A coupon and after-success settings become block attributes, so they ride to
+	 * the checkout as hidden fields exactly as block-configured ones do.
+	 *
+	 * Only `custom` after-success is accepted: `referrer` returns the reader where
+	 * they came from, which a link opened from an email or a QR code has no
+	 * referrer or history entry to satisfy.
+	 *
+	 * @param string $product_type  Product type slug from WC_Product::get_type().
+	 * @param int    $product_id    Requested product ID.
+	 * @param int    $variation_id  Requested variation ID (0 for none).
+	 * @param string $coupon        Requested coupon code ('' for none).
+	 * @param array  $after_success {
+	 *     Optional. Requested after-checkout behavior.
+	 *     @type string $behavior     'custom' to send the reader onward; anything
+	 *                                else leaves the thank-you screen alone.
+	 *     @type string $url          Destination for the 'custom' behavior.
+	 *     @type string $button_label Label for the continue button.
+	 * }
+	 * @return array Block attributes, or [] when the combination can't be served.
+	 */
+	public static function build_url_triggered_button_attrs( $product_type, $product_id, $variation_id = 0, $coupon = '', $after_success = [] ) {
+		$is_variable = in_array( $product_type, [ 'variable', 'variable-subscription' ], true );
+		if ( $variation_id && ! $is_variable ) {
+			return [];
+		}
+		$attrs = [
+			'product' => (string) $product_id,
+			// The button is submitted programmatically and never shown.
+			'text'    => __( 'Complete your purchase', 'newspack-blocks' ),
+		];
+		if ( $is_variable ) {
+			$attrs['is_variable'] = true;
+			if ( $variation_id ) {
+				$attrs['variation'] = (string) $variation_id;
+			}
+		}
+		// Strict check so a coupon code of "0" still rides along.
+		if ( '' !== $coupon ) {
+			$attrs['coupon'] = $coupon;
+		}
+		// The destination is restricted to allowed hosts here (sanitize_after_success_url()
+		// with no token), before it becomes a block attribute. view.php mints an
+		// after_success_token for any afterSuccessURL it renders — including this
+		// synthesized one — so that token only ever vouches for a destination this
+		// pre-validation already accepts. Loosening the check here would widen what
+		// the minted token blesses; an off-site destination still has to come from
+		// a block an editor authored.
+		$after_success_url = isset( $after_success['url'] ) ? self::sanitize_after_success_url( $after_success['url'] ) : '';
+		if ( isset( $after_success['behavior'] ) && 'custom' === $after_success['behavior'] && '' !== $after_success_url ) {
+			$attrs['afterSuccessBehavior'] = 'custom';
+			$attrs['afterSuccessURL']      = $after_success_url;
+			if ( ! empty( $after_success['button_label'] ) ) {
+				$attrs['afterSuccessButtonLabel'] = $after_success['button_label'];
+			}
+		}
+		return $attrs;
+	}
+
+	/**
+	 * Output the synthesized block, hidden. The URL trigger drives it
+	 * programmatically; any picker modals render separately via
+	 * render_variation_selection(), outside this hidden wrapper.
+	 */
+	public static function render_url_triggered_block() {
+		if ( '' === self::$url_triggered_block_html ) {
+			return;
+		}
+		echo '<div class="newspack-blocks__url-triggered-checkout" style="display:none">' . self::$url_triggered_block_html . '</div>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 	}
 
 	/**
@@ -793,6 +1152,7 @@ final class Modal_Checkout {
 
 			$cart_item_data['nyp'] = $price;
 			$cart_item_data['base_price'] = isset( $cart_item['base_price'] ) ? $cart_item['base_price'] : $cart_item['nyp'];
+			$cart_item_data = self::carry_modal_checkout_stamp( $cart_item_data, $cart_item );
 
 			if ( $price < $cart_item_data['base_price'] ) {
 				wp_send_json_error(
@@ -1041,9 +1401,9 @@ final class Modal_Checkout {
 		$title        = self::get_modal_checkout_labels( 'checkout_modal_title' );
 		$class_prefix = self::get_class_prefix();
 		?>
-		<div id="newspack_modal_checkout" class="<?php echo esc_attr( "$class_prefix {$class_prefix}__modal-container" ); ?>">
+		<dialog id="newspack_modal_checkout" class="<?php echo esc_attr( "$class_prefix {$class_prefix}__modal-container" ); ?>" aria-labelledby="newspack-modal-checkout-label">
 			<div class="<?php echo esc_attr( "{$class_prefix}__modal-container__overlay" ); ?>"></div>
-			<div class="<?php echo esc_attr( "{$class_prefix}__modal" ); ?>" role="dialog" aria-modal="true" aria-labelledby="newspack-modal-checkout-label">
+			<div class="<?php echo esc_attr( "{$class_prefix}__modal" ); ?>">
 				<header class="<?php echo esc_attr( "{$class_prefix}__modal__header" ); ?>">
 					<h2 id="newspack-modal-checkout-label"><?php echo esc_html( $title ); ?></h2>
 					<button class="<?php echo esc_attr( "{$class_prefix}__button {$class_prefix}__button--icon {$class_prefix}__button--ghost {$class_prefix}__modal__close" ); ?>">
@@ -1058,12 +1418,8 @@ final class Modal_Checkout {
 						<span></span>
 					</div>
 				</section>
-				<?php
-					// Hacky way to help trap focus in the modal for accessibility, without involving the iframe.
-					echo '<span tabindex="0" id="newspack-a11y-last-element"></span>';
-				?>
 			</div>
-		</div>
+		</dialog>
 		<?php
 	}
 
@@ -1121,14 +1477,15 @@ final class Modal_Checkout {
 				continue;
 			}
 			?>
-			<div
+			<dialog
 				class="<?php echo esc_attr( "$class_prefix {$class_prefix}__modal-container newspack-blocks__modal-variation" ); ?>"
 				data-product-id="<?php echo esc_attr( $product_id ); ?>"
+				aria-labelledby="newspack-modal-variation-label-<?php echo esc_attr( $product_id ); ?>"
 			>
 				<div class="<?php echo esc_attr( "{$class_prefix}__modal-container__overlay" ); ?>"></div>
-				<div class="<?php echo esc_attr( "{$class_prefix}__modal {$class_prefix}__modal--small" ); ?>" role="dialog" aria-modal="true" aria-labelledby="newspack-modal-checkout-label">
+				<div class="<?php echo esc_attr( "{$class_prefix}__modal {$class_prefix}__modal--small" ); ?>">
 					<header class="<?php echo esc_attr( "{$class_prefix}__modal__header" ); ?>">
-						<h2 id="newspack-modal-checkout-label"><?php echo esc_html( $title ); ?></h2>
+						<h2 id="newspack-modal-variation-label-<?php echo esc_attr( $product_id ); ?>"><?php echo esc_html( $title ); ?></h2>
 						<button class="<?php echo esc_attr( "{$class_prefix}__button {$class_prefix}__button--icon {$class_prefix}__button--ghost {$class_prefix}__modal__close" ); ?>">
 							<span class="screen-reader-text"><?php esc_html_e( 'Close', 'newspack-blocks' ); ?></span>
 							<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" role="img" aria-hidden="true" focusable="false">
@@ -1140,7 +1497,7 @@ final class Modal_Checkout {
 						<?php \Newspack\Subscriptions_Tiers::render_form( $product ); ?>
 					</section>
 				</div>
-			</div>
+			</dialog>
 			<?php
 		}
 	}
@@ -1171,7 +1528,7 @@ final class Modal_Checkout {
 			'newspack-blocks-modal-checkout',
 			plugins_url( 'dist/modalCheckout.js', \NEWSPACK_BLOCKS__PLUGIN_FILE ),
 			$dependencies,
-			\NEWSPACK_BLOCKS__VERSION,
+			\Newspack_Blocks::asset_version( 'modalCheckout' ),
 			[
 				'strategy'  => 'async',
 				'in_footer' => true,
@@ -1189,6 +1546,7 @@ final class Modal_Checkout {
 				'newspack_class_prefix' => self::get_class_prefix(),
 				'is_checkout_complete'  => function_exists( 'is_order_received_page' ) && is_order_received_page(),
 				'divider_text'          => esc_html__( 'Or', 'newspack-blocks' ),
+				'error_icon'            => method_exists( '\Newspack\Newspack_UI', 'get_notice_icons' ) ? \Newspack\Newspack_UI_Icons::get_svg( \Newspack\Newspack_UI::get_notice_icons()['error'] ) : '',
 				'is_error'              => ! is_checkout() && ! is_order_received_page(),
 				'labels'                => [
 					'billing_details'  => self::get_modal_checkout_labels( 'billing_details' ),
@@ -1203,7 +1561,7 @@ final class Modal_Checkout {
 			'newspack-blocks-modal-checkout',
 			plugins_url( 'dist/modalCheckout.css', \NEWSPACK_BLOCKS__PLUGIN_FILE ),
 			[],
-			\NEWSPACK_BLOCKS__VERSION
+			\Newspack_Blocks::asset_version( 'modalCheckout' )
 		);
 	}
 
@@ -1395,7 +1753,7 @@ final class Modal_Checkout {
 			'newspack-blocks-modal',
 			plugins_url( 'dist/modal.js', \NEWSPACK_BLOCKS__PLUGIN_FILE ),
 			[],
-			\NEWSPACK_BLOCKS__VERSION,
+			\Newspack_Blocks::asset_version( 'modal' ),
 			[
 				'strategy'  => 'async',
 				'in_footer' => true,
@@ -1444,7 +1802,7 @@ final class Modal_Checkout {
 			'newspack-blocks-modal',
 			plugins_url( 'dist/modal.css', \NEWSPACK_BLOCKS__PLUGIN_FILE ),
 			[],
-			\NEWSPACK_BLOCKS__VERSION
+			\Newspack_Blocks::asset_version( 'modal' )
 		);
 	}
 
@@ -1487,6 +1845,11 @@ final class Modal_Checkout {
 				// If template is not checkout or order received we want to render an error and back button in modal checkout context.
 				?>
 				<div class="newspack-ui__notice newspack-ui__notice--error">
+					<?php
+					if ( method_exists( '\Newspack\Newspack_UI', 'print_notice_icon' ) ) {
+						\Newspack\Newspack_UI::print_notice_icon( 'error' );
+					}
+					?>
 					<div>
 						<p>
 							<?php
@@ -1617,7 +1980,7 @@ final class Modal_Checkout {
 
 		$queried = get_queried_object();
 
-		return $queried instanceof WP_Post ? (int) $queried->ID : 0;
+		return $queried instanceof \WP_Post ? (int) $queried->ID : 0;
 	}
 
 	/**
@@ -1893,12 +2256,61 @@ final class Modal_Checkout {
 	}
 
 	/**
+	 * Whether the current request is a Store API checkout submission that has
+	 * reached its pre-payment hook, which is where a wallet's redirect URL is
+	 * built.
+	 *
+	 * WooCommerce builds the same order-received URL for the order-received
+	 * page itself, for emails and for order-pay. Limiting the marker fallback
+	 * to this request keeps the modal thank-you out of those pages. Store API
+	 * pay-for-order (`/checkout/<id>`) fires the same hook from the standalone
+	 * order-pay page, which is not inside the modal, so its route is excluded.
+	 *
+	 * @return bool
+	 */
+	private static function is_store_api_checkout_submission() {
+		if ( ! did_action( 'woocommerce_store_api_checkout_order_processed' ) ) {
+			return false;
+		}
+		$rest_route = isset( $GLOBALS['wp']->query_vars['rest_route'] ) ? (string) $GLOBALS['wp']->query_vars['rest_route'] : '';
+		return (bool) preg_match( '#^/wc/store(/v\d+)?/checkout/?$#', $rest_route );
+	}
+
+	/**
+	 * Whether the request's referer names a page, rather than being absent or
+	 * cut back to the site's origin.
+	 *
+	 * A Referrer-Policy that strips the modal's query (strict-origin, origin,
+	 * no-referrer) leaves the origin at most. A referer that kept a path or a
+	 * query, and that is_modal_checkout_origin() did not read as modal, came
+	 * from a page outside the modal, such as the regular checkout page paid
+	 * with a cart the modal stamped earlier. A browser set to trim referers to
+	 * their path is the exception: it sends the modal's own path.
+	 *
+	 * @return bool
+	 */
+	private static function has_page_referer() {
+		$referer = isset( $_SERVER['HTTP_REFERER'] ) ? esc_url_raw( wp_unslash( $_SERVER['HTTP_REFERER'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+
+		if ( ! $referer ) {
+			return false;
+		}
+
+		$path  = (string) \wp_parse_url( $referer, PHP_URL_PATH );
+		$query = (string) \wp_parse_url( $referer, PHP_URL_QUERY );
+
+		return ( '' !== $path && '/' !== $path ) || '' !== $query;
+	}
+
+	/**
 	 * Return URL for modal checkout "thank you" page.
 	 *
 	 * Origin detection covers the referer so that express-wallet (Apple Pay /
 	 * Google Pay) Store API submissions — JSON bodies with no request params —
 	 * get a decorated return URL and land on the modal thank-you, where the
-	 * front-end GA4 purchase event fires.
+	 * front-end GA4 purchase event fires. A Referrer-Policy can strip that
+	 * referer's query, so a Store API checkout whose referer names no page
+	 * also falls back to the order's modal marker.
 	 *
 	 * @param string   $url The URL to redirect to.
 	 * @param WC_Order $order The order related to the transaction.
@@ -1906,16 +2318,20 @@ final class Modal_Checkout {
 	 * @return string
 	 */
 	public static function woocommerce_get_return_url( $url, $order ) {
-		if ( ! self::is_modal_checkout_origin() || self::has_unsupported_payment_gateway() ) {
+		$is_modal_checkout = self::is_modal_checkout_origin() || ( self::is_store_api_checkout_submission() && self::is_modal_checkout_order( $order ) && ! self::has_page_referer() );
+		if ( ! $is_modal_checkout || self::has_unsupported_payment_gateway() ) {
 			return $url;
 		}
 
+		// Encoded because add_query_arg() does not encode what it is given: a
+		// destination carrying its own query string would otherwise split, and
+		// its second param would become a param of the thank-you URL.
 		$args = array_merge(
 			[
 				'modal_checkout' => '1',
 				'email'          => isset( $_REQUEST['billing_email'] ) ? rawurlencode( \sanitize_email( \wp_unslash( $_REQUEST['billing_email'] ) ) ) : '', // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			],
-			self::get_after_success_params()
+			array_map( 'rawurlencode', self::get_after_success_params() )
 		);
 
 		// Pass order ID for modal checkout templates.
@@ -2370,9 +2786,26 @@ final class Modal_Checkout {
 		if ( '' === $coupon_code || ! function_exists( 'wc_coupons_enabled' ) || ! \wc_coupons_enabled() ) {
 			return;
 		}
-		$coupon    = new \WC_Coupon( $coupon_code );
-		$discounts = new \WC_Discounts( \WC()->cart );
-		if ( true === $discounts->is_coupon_valid( $coupon ) && \WC()->cart->apply_coupon( $coupon_code ) ) {
+		try {
+			$coupon    = new \WC_Coupon( $coupon_code );
+			$discounts = new \WC_Discounts( \WC()->cart );
+			$applied   = true === $discounts->is_coupon_valid( $coupon ) && \WC()->cart->apply_coupon( $coupon_code );
+		} catch ( \Exception $e ) {
+			// A persistent object cache can hold a code-to-ID mapping that
+			// outlives the coupon post, and WooCommerce's data store throws
+			// when it reads the missing post. Skip the coupon rather than
+			// fataling the checkout the reader is standing on — but leave a
+			// trail: without it, a cache stuck in this state silently charges
+			// every reader on the promo link full price.
+			if ( function_exists( 'wc_get_logger' ) ) {
+				wc_get_logger()->warning(
+					sprintf( 'Modal checkout: skipped auto-applying coupon "%s": %s', $coupon_code, $e->getMessage() ),
+					[ 'source' => 'newspack-blocks' ]
+				);
+			}
+			return;
+		}
+		if ( $applied ) {
 			// apply_coupon() queues a "Coupon code applied successfully." success
 			// notice; clear it so the auto-apply stays silent for the reader.
 			if ( function_exists( 'wc_clear_notices' ) ) {
@@ -2458,10 +2891,13 @@ final class Modal_Checkout {
 	/**
 	 * Is the current request only to validate billing field inputs on the first modal screen?
 	 *
+	 * True only for a request whose nonce process_checkout_action() has verified and
+	 * which it accepted as validation-only.
+	 *
 	 * @return bool True if the request is for validation only.
 	 */
 	private static function is_validation_only() {
-		return boolval( filter_input( INPUT_POST, 'is_validation_only', FILTER_SANITIZE_NUMBER_INT ) );
+		return self::$is_validation_only_request;
 	}
 
 	/**
@@ -2518,6 +2954,12 @@ final class Modal_Checkout {
 			}
 			if ( $gate_post_id ) {
 				$params['gate_post_id'] = $gate_post_id;
+			}
+			foreach ( self::CONTEXTUAL_PROMPT_KEYS as $key ) {
+				$value = filter_input( INPUT_GET, $key, FILTER_SANITIZE_SPECIAL_CHARS );
+				if ( $value ) {
+					$params[ $key ] = $value;
+				}
 			}
 			$location = \add_query_arg( $params, $location );
 		}
@@ -2610,6 +3052,25 @@ final class Modal_Checkout {
 		}
 
 		return $is_modal_checkout;
+	}
+
+	/**
+	 * Match the express checkout wallet buttons (Apple Pay, Google Pay) to the Newspack UI button radius.
+	 *
+	 * The buttons are drawn by Stripe inside its own iframes, so CSS can't reach them. The value
+	 * mirrors --newspack-ui-radius-button.
+	 *
+	 * @param mixed $params Express checkout script params from WooCommerce Stripe Gateway or WooPayments.
+	 *
+	 * @return mixed Params with the button radius set on modal checkout requests.
+	 */
+	public static function set_express_checkout_button_radius( $params ) {
+		if ( ! is_array( $params ) || ! self::is_modal_checkout() ) {
+			return $params;
+		}
+		$params['button']           = isset( $params['button'] ) && is_array( $params['button'] ) ? $params['button'] : [];
+		$params['button']['radius'] = 8;
+		return $params;
 	}
 
 	/**
@@ -2794,7 +3255,7 @@ final class Modal_Checkout {
 								<span class="currency"><?php echo esc_html( $currency_symbol ); ?></span>
 								<input type="number" min="0" step=".01" name="price" placeholder="<?php echo esc_attr( $price ); ?>" onwheel="return false" />
 							</label>
-							<button type="submit" class="<?php echo esc_attr( "{$class_prefix}__button {$class_prefix}__button--outline" ); ?>">
+							<button type="submit" class="<?php echo esc_attr( "{$class_prefix}__button {$class_prefix}__button--secondary" ); ?>">
 								<?php echo esc_html( self::get_modal_checkout_labels( 'checkout_nyp_apply' ) ); ?>
 							</button>
 						</p>
@@ -2880,7 +3341,7 @@ final class Modal_Checkout {
 			<input type="hidden" name="product_id" value="<?php echo esc_attr( $product->get_id() ); ?>" />
 			<p class="input-quantity">
 				<input type="number" id="modal_checkout_quantity" name="quantity" step="1" min="<?php echo esc_attr( $args['min'] ); ?>" <?php echo $args['max'] > 0 ? 'max="' . esc_attr( $args['max'] ) . '"' : ''; ?> value="<?php echo esc_attr( $quantity ); ?>" onwheel="return false" />
-				<button type="submit" class="<?php echo esc_attr( "{$class_prefix}__button {$class_prefix}__button--outline" ); ?>"><?php esc_html_e( 'Update', 'newspack-blocks' ); ?></button>
+				<button type="submit" class="<?php echo esc_attr( "{$class_prefix}__button {$class_prefix}__button--secondary" ); ?>"><?php esc_html_e( 'Update', 'newspack-blocks' ); ?></button>
 			</p>
 			<p class="result <?php echo esc_attr( "{$class_prefix}__helper-text" ); ?>"><?php echo esc_html( $args['help'] ); ?></p>
 		</form>
@@ -3185,7 +3646,6 @@ final class Modal_Checkout {
 				'checkout_confirm'           => __( 'Complete transaction', 'newspack-blocks' ),
 				'checkout_confirm_variation' => __( 'Purchase', 'newspack-blocks' ),
 				'checkout_edit_billing'      => __( 'Edit billing information', 'newspack-blocks' ),
-				'checkout_cancel'            => __( 'Cancel', 'newspack-blocks' ),
 				'checkout_success'           => __( 'Transaction successful', 'newspack-blocks' ),
 				'checkout_nyp'               => __( "Your contribution directly funds our work. If you're moved to do so, you can opt to pay more than the standard rate.", 'newspack-blocks' ),
 				'checkout_nyp_thankyou'      => __( "Thank you for your generosity! We couldn't do this without you!", 'newspack-blocks' ),

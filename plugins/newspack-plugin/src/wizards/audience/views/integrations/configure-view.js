@@ -5,7 +5,7 @@ import { __, sprintf } from '@wordpress/i18n';
 import { CheckboxControl, SelectControl, ToggleControl } from '@wordpress/components';
 import { useDispatch } from '@wordpress/data';
 import { useEffect, useMemo, useRef, useState } from '@wordpress/element';
-import { Stack } from '@wordpress/ui';
+import { Badge, Stack } from '@wordpress/ui';
 
 /**
  * Internal dependencies
@@ -54,7 +54,10 @@ export const operatorOptionsForField = field => {
 				{ label: __( 'Multiple values', 'newspack-plugin' ), value: 'list__in' },
 			];
 		case 'boolean':
-			// A boolean can't be range- or list-matched; only exact (text) match applies.
+			// A boolean can't be range- or list-matched, so exact match is the only
+			// operator offered. The Yes/No segment criterion Promoted_Fields builds
+			// for a boolean uses its own matcher, where Campaigns has one, rather
+			// than this operator.
 			return [ { label: __( 'Text', 'newspack-plugin' ), value: 'default' } ];
 		default:
 			// 'string' / unknown: fall back to the options-presence heuristic.
@@ -487,7 +490,7 @@ const ConfigureViewInner = ( { integrations, loading, inFlightChanges, saving, o
 				{ /* Section 2: Inbound */ }
 				{ inboundField && ( inboundOptions.length > 0 || !! inboundToggleField ) && (
 					<>
-						<Divider alignment="full-width" variant="tertiary" marginTop={ 64 } marginBottom={ 64 } />
+						<Divider alignment="full-width" variant="tertiary" />
 						<Grid columns={ 2 } gutter={ 32 } noMargin>
 							<SectionHeader heading={ 2 } title={ __( 'Inbound', 'newspack-plugin' ) } noMargin />
 							<Stack direction="column" gap="xl">
@@ -558,7 +561,7 @@ const ConfigureViewInner = ( { integrations, loading, inFlightChanges, saving, o
 				{ /* Section 3: Outbound */ }
 				{ ( outboundGroups.length > 0 || visibleOutboundSettingsFields.length > 0 || !! outboundToggleField ) && (
 					<>
-						<Divider alignment="full-width" variant="tertiary" marginTop={ 64 } marginBottom={ 64 } />
+						<Divider alignment="full-width" variant="tertiary" />
 						<Grid columns={ 2 } gutter={ 32 } noMargin>
 							<SectionHeader heading={ 2 } title={ __( 'Outbound', 'newspack-plugin' ) } noMargin />
 							<Stack direction="column" gap="xl">
@@ -590,18 +593,34 @@ const ConfigureViewInner = ( { integrations, loading, inFlightChanges, saving, o
 													defaultOpen={ index === 0 }
 												>
 													<Stack direction="column" gap="sm">
-														{ group.fields.map( fieldName => (
-															<CheckboxControl
-																className="newspack-checkbox-control"
-																key={ fieldName }
-																label={ fieldName }
-																checked={ selected.includes( fieldName ) }
-																onChange={ checked =>
-																	handleCheckboxListChange( outboundField.key, currentValue, fieldName, checked )
-																}
-																__nextHasNoMarginBottom
-															/>
-														) ) }
+														{ group.fields.map( fieldName => {
+															const details = group.field_details?.[ fieldName ];
+															const isNew = 'new' === details?.status || 'updated' === details?.status;
+															return (
+																<div className="newspack-outbound-field-row" key={ fieldName }>
+																	<CheckboxControl
+																		className="newspack-outbound-field-row__checkbox"
+																		label={ fieldName }
+																		help={ details?.description || undefined }
+																		checked={ selected.includes( fieldName ) }
+																		onChange={ checked =>
+																			handleCheckboxListChange(
+																				outboundField.key,
+																				currentValue,
+																				fieldName,
+																				checked
+																			)
+																		}
+																		__nextHasNoMarginBottom
+																	/>
+																	{ isNew && (
+																		<span className="newspack-outbound-field-row__badges">
+																			<Badge intent="stable">{ __( 'New', 'newspack-plugin' ) }</Badge>
+																		</span>
+																	) }
+																</div>
+															);
+														} ) }
 													</Stack>
 												</CollapsibleGroup.Item>
 											);

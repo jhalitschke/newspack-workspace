@@ -94,7 +94,7 @@ export default function ImpactStats( {
 	const tiles: Tile[] = [
 		{
 			id: 'products',
-			label: __( 'Products affected', 'newspack-plugin' ),
+			label: __( 'Affected products', 'newspack-plugin' ),
 			...bounded( totalMatching, countLimited, countBound ),
 			description: productsDescription,
 			actionLabel: __( 'View Affected Products', 'newspack-plugin' ),
@@ -131,7 +131,9 @@ export default function ImpactStats( {
 	}
 
 	return (
-		<Grid className="newspack-pricing-rules__stats" columns={ tiles.length } gutter={ 16 } noMargin>
+		// Fixed rather than the tile count, so the catalog route's lone card keeps the
+		// width it has on the rule preview instead of stretching to the full row.
+		<Grid className="newspack-pricing-rules__stats" columns={ 4 } gutter={ 16 } noMargin>
 			{ tiles.map( ( { id, label, value, valueLabel, description, note, actionLabel, onAction } ) => (
 				<StatCard.Root key={ id }>
 					<StatCard.Label>{ label }</StatCard.Label>

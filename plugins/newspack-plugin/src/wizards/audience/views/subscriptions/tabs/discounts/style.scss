@@ -12,15 +12,6 @@
 		padding: 0 var(--newspack-wizard-section-space);
 	}
 
-	&__applies-to {
-		display: inline-block;
-	}
-
-	&__applies-to-excluded {
-		color: wp-colors.$gray-700;
-		display: block;
-	}
-
 	&__fetching {
 		display: flex;
 		justify-content: center;
@@ -64,9 +55,17 @@
 		}
 	}
 
-	.dataviews-title-field--clickable:focus:not(:focus-visible) {
-		box-shadow: none;
-		color: inherit;
+	// An auto-layout table sizes a cell to its content, so a rule naming two long
+	// subscriptions widens this column until the ones after it are pushed
+	// off-screen. DataViews caps this wrapper itself, but at 80ch — wide enough
+	// to still overflow the table — so the cap is tightened here rather than
+	// introduced. It has to be done in CSS: `layout.styles` widths reach every
+	// other column, but the primary column is rendered by a branch that does not
+	// read them, and Subscription is the `titleField` for this view.
+	// The `:not()` repeats the one DataViews uses, so this wins on specificity
+	// rather than on which stylesheet a bundler happens to emit last.
+	.dataviews-view-table__primary-column-content:not(.dataviews-column-primary__media) {
+		max-width: 40ch;
 	}
 
 	&__preview-more td {

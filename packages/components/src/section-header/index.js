@@ -7,7 +7,7 @@
  */
 import { __ } from '@wordpress/i18n';
 import { useEffect, useRef } from '@wordpress/element';
-import { DropdownMenu, MenuItem, Tooltip, __experimentalHStack as HStack } from '@wordpress/components'; // eslint-disable-line @wordpress/no-unsafe-wp-apis
+import { DropdownMenu, MenuItem, __experimentalHStack as HStack } from '@wordpress/components'; // eslint-disable-line @wordpress/no-unsafe-wp-apis
 import { Icon, chevronLeft, moreVertical } from '@wordpress/icons';
 import { Badge } from '@wordpress/ui';
 
@@ -32,6 +32,7 @@ import classnames from 'classnames';
  * @property {boolean}            [centered=false]   - Indicates if the header is centered.
  * @property {?string}            [className=null]   - Additional CSS class name, applied to the outer container.
  * @property {string|Function|*}  [description]      - Description of the section.
+ * @property {boolean}            [fullWidthText]    - Lets the title and description span the full header width. With a back nav they are otherwise capped at half, which suits a page-wide header but not one already sitting in a column.
  * @property {number}             [heading=2]        - HTML heading level, e.g., 1 for h1, 2 for h2, etc.
  * @property {string|Function|*}  [icon]             - Icon to display in the header.
  * @property {boolean}            [isWhite=false]    - Indicates if the header should use a white theme.
@@ -57,6 +58,7 @@ const SectionHeader = ( {
 	centered = false,
 	className = null,
 	description = '',
+	fullWidthText = false,
 	heading = 2,
 	icon = null,
 	isWhite = false,
@@ -71,7 +73,7 @@ const SectionHeader = ( {
 	children = null,
 } ) => {
 	// If id is in the URL as a scrollTo param, scroll to it on render.
-	const ref = useRef();
+	const ref = useRef( undefined );
 	useEffect( () => {
 		const params = new Proxy( new URLSearchParams( window.location.search ), {
 			get: ( searchParams, prop ) => searchParams.get( prop ),
@@ -126,13 +128,16 @@ const SectionHeader = ( {
 				) }
 				{ menu?.length > 0 && (
 					<DropdownMenu className="newspack-section-header__menu" icon={ moreVertical } label={ __( 'More options', 'newspack-plugin' ) }>
-						{ () =>
+						{ ( { onClose } ) =>
 							menu.map( ( item, index ) => (
 								<MenuItem
 									key={ index }
 									icon={ item.icon }
 									href={ item.href }
-									onClick={ item.action }
+									onClick={ event => {
+										onClose();
+										item.action?.( event );
+									} }
 									disabled={ item.disabled || false }
 									isDestructive={ item.destructive || false }
 								>
@@ -154,6 +159,7 @@ const SectionHeader = ( {
 			className={ classnames(
 				'newspack-section-header__container',
 				backNav && 'newspack-section-header--has-back-nav',
+				fullWidthText && 'newspack-section-header--full-width-text',
 				primaryAction && 'newspack-section-header--has-primary-action',
 				className
 			) }
@@ -168,9 +174,7 @@ const SectionHeader = ( {
 				{ backNav ? (
 					<HStack alignment="left" style={ { position: 'relative' } }>
 						<div className="newspack-section-header__back-nav">
-							<Tooltip text={ __( 'Go back', 'newspack-plugin' ) }>
-								<Button href={ backNav } icon={ chevronLeft } variant="tertiary" />
-							</Tooltip>
+							<Button href={ backNav } icon={ chevronLeft } label={ __( 'Go back', 'newspack-plugin' ) } variant="tertiary" />
 						</div>
 						{ titleContent }
 					</HStack>

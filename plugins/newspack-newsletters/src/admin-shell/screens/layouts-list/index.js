@@ -6,13 +6,14 @@
 
 import { getBlockType, registerBlockType } from '@wordpress/blocks';
 import { registerCoreBlocks } from '@wordpress/block-library';
-import { Spinner } from '@wordpress/components';
-import { DataViews } from '@wordpress/dataviews/wp';
 import { useCallback, useEffect, useMemo, useState } from '@wordpress/element';
-import { __ } from '@wordpress/i18n';
+import { __, _n, sprintf } from '@wordpress/i18n';
+
+import { DataViews } from 'newspack-components';
 
 import { getAdminUrl } from '../../admin-globals';
 import HeaderCount from '../../components/header-count';
+import LoadingState from '../../components/loading-state';
 import ItemsPerPage from '../../components/items-per-page';
 import { useHeaderActions } from '../../header-actions-context';
 import usePersistedView from '../../hooks/use-persisted-view';
@@ -21,7 +22,7 @@ import { isFetchAllPerPage, PER_PAGE_ALL } from '../../utils/per-page';
 import { LAYOUT_CPT_SLUG } from '../../../utils/consts';
 import useLayoutsData from './use-layouts-data';
 import usePrebuiltLayouts from './use-prebuilt-layouts';
-import { getFields, PREBUILT_AUTHOR_VALUE } from './fields';
+import { FIELD_IDS, getFields, PREBUILT_AUTHOR_VALUE } from './fields';
 import { getActions, renameLayout } from './actions';
 import { getInitialView } from './initial-filters';
 
@@ -59,13 +60,9 @@ const DEFAULT_VIEW = {
 	titleField: 'title',
 	mediaField: 'preview',
 	fields: [ 'author' ],
-	...getInitialView(),
 };
 
-const DEFAULT_LAYOUTS = {
-	grid: {},
-	table: {},
-};
+const DEFAULT_LAYOUTS = { grid: {} };
 
 // Suppress the built-in ViewConfig per-page control — the custom
 // `ItemsPerPage` renders in its place inside the View options popover.
@@ -74,12 +71,19 @@ const DEFAULT_LAYOUTS = {
 const DATAVIEWS_CONFIG = { perPageSizes: [] };
 const PER_PAGE_OPTIONS = [ 12, 24, 48, 96, PER_PAGE_ALL ];
 
+const PERSIST_OPTIONS = {
+	perPageOptions: PER_PAGE_OPTIONS,
+	fieldIds: FIELD_IDS,
+	layoutTypes: Object.keys( DEFAULT_LAYOUTS ),
+	urlPatch: getInitialView(),
+};
+
 export default function LayoutsListScreen() {
 	useEffect( () => {
 		ensureCoreBlocksRegistered();
 	}, [] );
 
-	const [ view, setView ] = usePersistedView( 'layouts-list', DEFAULT_VIEW, PER_PAGE_OPTIONS );
+	const [ view, setView ] = usePersistedView( 'layouts-list', DEFAULT_VIEW, PERSIST_OPTIONS );
 	const [ renamingId, setRenamingId ] = useState( null );
 	// Bumping this forces every write path to refetch the saved data.
 	const [ mutationKey, setMutationKey ] = useState( 0 );
@@ -153,13 +157,7 @@ export default function LayoutsListScreen() {
 		return baseView;
 	}, [ view, showSaved, couldRideAlong, isPrebuiltLoading, ridingAlong, firstPageSavedSlots, restrictedAuthorIds ] );
 
-	const {
-		data: savedData,
-		paginationInfo: savedPagination,
-		isLoading,
-		hasResolved: savedHasResolved,
-		progress,
-	} = useLayoutsData( savedView, mutationKey );
+	const { data: savedData, paginationInfo: savedPagination, isLoading, hasResolved: savedHasResolved } = useLayoutsData( savedView, mutationKey );
 
 	const filteredPrebuilts = showPrebuilts ? prebuiltData : [];
 	const filteredSaved = showSaved ? savedData : [];
@@ -172,7 +170,7 @@ export default function LayoutsListScreen() {
 		const elements = [ { value: PREBUILT_AUTHOR_VALUE, label: __( 'Newspack', 'newspack-newsletters' ) } ];
 		const seen = new Set();
 		savedData.forEach( item => {
-			const author = item?._embedded?.author?.[ 0 ];
+			const author = item?.newspack_newsletters_author;
 			const id = author?.id;
 			const name = author?.name;
 			if ( id && name && ! seen.has( id ) ) {
@@ -210,18 +208,6 @@ export default function LayoutsListScreen() {
 			totalPages: Math.max( 1, totalPages ),
 		};
 	}, [ savedPagination, prebuiltCount, showSaved, authorShowPrebuilts, ridingAlong, firstPageSavedSlots, view.perPage, view.search, fetchingAll ] );
-
-	// `mediaField` is grid-only — in table mode the per-row iframe blows
-	// out row heights, so strip it on layout switches.
-	const onChangeView = useCallback( next => {
-		if ( next.type === 'table' ) {
-			setView( { ...next, mediaField: undefined } );
-		} else if ( next.type === 'grid' && ! next.mediaField ) {
-			setView( { ...next, mediaField: 'preview' } );
-		} else {
-			setView( next );
-		}
-	}, [] );
 
 	const onMutated = useCallback( () => setMutationKey( key => key + 1 ), [] );
 
@@ -279,34 +265,36 @@ export default function LayoutsListScreen() {
 	}, [ hasResolvedOnce, isPrebuiltLoading, showSaved, savedHasResolved ] );
 
 	if ( ! hasResolvedOnce ) {
-		return (
-			<div className="newspack-newsletters-admin__loading">
-				<Spinner />
-			</div>
-		);
+		return <LoadingState label={ __( 'Fetching layouts…', 'newspack-newsletters' ) } />;
 	}
 
 	return (
 		<>
 			<HeaderCount count={ paginationInfo.totalItems } />
 			<DataViews
+				countLabel={ ( count, formatted ) =>
+					sprintf(
+						/* translators: %s: number of layouts. */
+						_n( '%s layout', '%s layouts', count, 'newspack-newsletters' ),
+						formatted
+					)
+				}
 				className="newspack-newsletters-list newspack-newsletters-layouts-list"
 				data={ data }
 				fields={ fields }
 				view={ view }
-				onChangeView={ onChangeView }
+				onChangeView={ setView }
 				actions={ actions }
 				paginationInfo={ paginationInfo }
 				defaultLayouts={ DEFAULT_LAYOUTS }
 				isLoading={ isLoading || isPrebuiltLoading }
 				getItemId={ item => String( item.id ) }
-				search
 				config={ DATAVIEWS_CONFIG }
+				inlineFilters
 				header={
 					<ItemsPerPage
 						value={ view.perPage }
 						options={ PER_PAGE_OPTIONS }
-						progress={ progress }
 						onChange={ perPage => setView( current => ( { ...current, perPage, page: 1 } ) ) }
 					/>
 				}

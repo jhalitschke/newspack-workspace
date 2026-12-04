@@ -2,14 +2,15 @@
  * Ads list screen — React DataView replacing the classic ads CPT list.
  */
 
-import { Button, __experimentalHStack as HStack, Spinner } from '@wordpress/components'; // eslint-disable-line @wordpress/no-unsafe-wp-apis
-import { DataViews } from '@wordpress/dataviews/wp';
+import { Button } from '@wordpress/components';
 import { useCallback, useEffect, useMemo, useRef, useState } from '@wordpress/element';
-import { __ } from '@wordpress/i18n';
+import { __, _n, sprintf } from '@wordpress/i18n';
+import { EmptyState, Stack } from '@wordpress/ui';
 import { emailAd } from 'newspack-icons';
 
-import { EmptyState } from 'newspack-components';
+import { DataViews } from 'newspack-components';
 import { getAdminUrl } from '../../admin-globals';
+import LoadingState from '../../components/loading-state';
 import HeaderCount from '../../components/header-count';
 import ItemsPerPage from '../../components/items-per-page';
 import { EMPTY_STATE_CLASS, getEmptyStateHeading } from '../../constants';
@@ -18,7 +19,7 @@ import usePersistedView from '../../hooks/use-persisted-view';
 import isStrictlyEmpty from '../../utils/is-strictly-empty';
 import { fetchAllTerms, idsMissingFromOptions, mergeTerms } from '../../utils/terms';
 import useAdsData from './use-ads-data';
-import { getFields } from './fields';
+import { FIELD_IDS, getFields } from './fields';
 import { getActions } from './actions';
 import { getInitialView } from './initial-filters';
 import AdsQuickEditPanel from './quick-edit-panel';
@@ -31,11 +32,20 @@ const DEFAULT_VIEW = {
 	search: '',
 	filters: [],
 	titleField: 'title',
-	fields: [ 'advertiser', 'ad_placement', 'status', 'start_date', 'expiry_date', 'impressions', 'clicks', 'price' ],
-	...getInitialView(),
+	descriptionField: 'advertiser',
+	fields: [ 'status', 'start_date', 'expiry_date', 'ad_placement', 'impressions', 'clicks', 'price' ],
 };
 
 const DEFAULT_LAYOUTS = { table: {} };
+
+const PERSIST_OPTIONS = {
+	fieldIds: FIELD_IDS,
+	layoutTypes: Object.keys( DEFAULT_LAYOUTS ),
+	urlPatch: getInitialView(),
+	// The advertiser now sits under the title, so a view saved while it had its
+	// own column would show it twice. The field stays for its filter.
+	normalize: view => ( { ...view, fields: ( view.fields || [] ).filter( field => field !== 'advertiser' ) } ),
+};
 
 // Suppress the built-in ViewConfig per-page control — the custom
 // `ItemsPerPage` renders in its place inside the View options popover.
@@ -89,9 +99,9 @@ function useFilterTerms() {
 }
 
 export default function AdsListScreen() {
-	const [ view, setView ] = usePersistedView( 'ads-list', DEFAULT_VIEW );
+	const [ view, setView ] = usePersistedView( 'ads-list', DEFAULT_VIEW, PERSIST_OPTIONS );
 	const [ quickEditItem, setQuickEditItem ] = useState( null );
-	const { data, paginationInfo, isLoading, hasResolved, hasLoadedOnce, trashCount, progress, refresh } = useAdsData( view );
+	const { data, paginationInfo, isLoading, hasResolved, hasLoadedOnce, trashCount, refresh } = useAdsData( view );
 	const [ filterTerms, reloadFilterTerms ] = useFilterTerms();
 
 	const addNewHref = `${ getAdminUrl() }post-new.php?post_type=${ ADS_CPT }`;
@@ -131,6 +141,7 @@ export default function AdsListScreen() {
 	const actions = useMemo( () => getActions( { refresh, openQuickEdit } ), [ refresh, openQuickEdit ] );
 
 	const isStrictEmpty = isStrictlyEmpty( { hasLoadedOnce, isLoading, paginationInfo, trashCount, view } );
+	const HeadingTag = getEmptyStateHeading() === 1 ? 'h1' : 'h2';
 
 	useHeaderActions(
 		useMemo(
@@ -149,31 +160,28 @@ export default function AdsListScreen() {
 	);
 
 	if ( ! hasResolved ) {
-		return (
-			<HStack className="newspack-newsletters-admin__loading" justify="center">
-				<Spinner />
-			</HStack>
-		);
+		return <LoadingState label={ __( 'Fetching ads…', 'newspack-newsletters' ) } />;
 	}
 
 	if ( isStrictEmpty ) {
 		return (
-			<EmptyState.Root className={ EMPTY_STATE_CLASS }>
-				<EmptyState.Header
-					icon={ emailAd }
-					heading={ getEmptyStateHeading() }
-					title={ __( 'Get started with newsletter ads', 'newspack-newsletters' ) }
-					description={ __(
-						'Monetise newsletters with sponsored or house ads. Schedule by date, target by placement or category.',
-						'newspack-newsletters'
-					) }
-				/>
-				<EmptyState.Actions>
-					<Button variant="primary" href={ addNewHref }>
-						{ __( 'Add Newsletter Ad', 'newspack-newsletters' ) }
-					</Button>
-				</EmptyState.Actions>
-			</EmptyState.Root>
+			<Stack direction="column" align="center">
+				<EmptyState.Root className={ EMPTY_STATE_CLASS }>
+					<EmptyState.Icon icon={ emailAd } />
+					<EmptyState.Title render={ <HeadingTag /> }>{ __( 'No newsletter ads yet', 'newspack-newsletters' ) }</EmptyState.Title>
+					<EmptyState.Description>
+						{ __(
+							'Run sponsored or house ads in newsletters. Each ad runs on the dates you set, in the placements or categories you pick.',
+							'newspack-newsletters'
+						) }
+					</EmptyState.Description>
+					<EmptyState.Actions>
+						<Button variant="primary" href={ addNewHref }>
+							{ __( 'Add Newsletter Ad', 'newspack-newsletters' ) }
+						</Button>
+					</EmptyState.Actions>
+				</EmptyState.Root>
+			</Stack>
 		);
 	}
 
@@ -181,6 +189,13 @@ export default function AdsListScreen() {
 		<>
 			<HeaderCount count={ paginationInfo.totalItems } />
 			<DataViews
+				countLabel={ ( count, formatted ) =>
+					sprintf(
+						/* translators: %s: number of ads. */
+						_n( '%s ad', '%s ads', count, 'newspack-newsletters' ),
+						formatted
+					)
+				}
 				className="newspack-newsletters-list newspack-newsletters-ads-list"
 				data={ data }
 				fields={ fields }
@@ -191,15 +206,9 @@ export default function AdsListScreen() {
 				defaultLayouts={ DEFAULT_LAYOUTS }
 				isLoading={ isLoading }
 				getItemId={ item => String( item.id ) }
-				search
 				config={ DATAVIEWS_CONFIG }
-				header={
-					<ItemsPerPage
-						value={ view.perPage }
-						progress={ progress }
-						onChange={ perPage => setView( current => ( { ...current, perPage, page: 1 } ) ) }
-					/>
-				}
+				inlineFilters
+				header={ <ItemsPerPage value={ view.perPage } onChange={ perPage => setView( current => ( { ...current, perPage, page: 1 } ) ) } /> }
 			/>
 			{ quickEditItem && (
 				<AdsQuickEditPanel

@@ -99,6 +99,42 @@ if ( ! function_exists( 'WC' ) ) {
 				}
 
 				/**
+				 * Number of times the checkout double's process_checkout() ran.
+				 *
+				 * @var int
+				 */
+				public $process_checkout_calls = 0;
+				/**
+				 * Mimic WC()->checkout() with a double that records process_checkout() calls.
+				 *
+				 * @return object
+				 */
+				public function checkout() {
+					$container = $this;
+					return new class( $container ) {
+						/**
+						 * The container to record on.
+						 *
+						 * @var object
+						 */
+						private $container;
+						/**
+						 * Keep the container.
+						 *
+						 * @param object $container The WC() double.
+						 */
+						public function __construct( $container ) {
+							$this->container = $container;
+						}
+						/**
+						 * Record the call instead of processing a checkout.
+						 */
+						public function process_checkout() {
+							++$this->container->process_checkout_calls;
+						}
+					};
+				}
+				/**
 				 * Mimic WC()->payment_gateways() with no registered gateways.
 				 *
 				 * @return object
@@ -141,6 +177,36 @@ if ( ! class_exists( 'WC_Validation' ) ) {
 	}
 }
 
+if ( ! function_exists( 'wc_nocache_headers' ) ) {
+	/**
+	 * Mock WooCommerce nocache headers as a no-op.
+	 */
+	function wc_nocache_headers() { // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedFunctionFound -- Mock WooCommerce global.
+	}
+}
+if ( ! function_exists( 'wc_get_cart_url' ) ) {
+	/**
+	 * Mock WooCommerce cart URL.
+	 *
+	 * @return string
+	 */
+	function wc_get_cart_url() { // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedFunctionFound -- Mock WooCommerce global.
+		return home_url( '/cart/' );
+	}
+}
+if ( ! function_exists( 'wc_maybe_define_constant' ) ) {
+	/**
+	 * Mock WooCommerce constant helper.
+	 *
+	 * @param string $name  Constant name.
+	 * @param mixed  $value Constant value.
+	 */
+	function wc_maybe_define_constant( $name, $value ) { // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedFunctionFound -- Mock WooCommerce global.
+		if ( ! defined( $name ) ) {
+			define( $name, $value );
+		}
+	}
+}
 if ( ! function_exists( 'wc_get_checkout_url' ) ) {
 	/**
 	 * Mock WooCommerce checkout URL helper.
@@ -475,12 +541,21 @@ class ModalCheckoutTest extends WP_UnitTestCase_Blocks { // phpcs:ignore
 			$_POST['post_data'],
 			$_POST['express_payment_type'],
 			$_POST['quantity'],
+			$_POST['is_validation_only'],
+			$_POST['newspack_blocks_checkout_action'],
+			$_POST['newspack_checkout_nonce'],
+			$_POST['woocommerce_checkout_update_totals'],
 			$_GET['quantity'],
 			$_REQUEST['modal_checkout'],
 			$_REQUEST['post_data'],
 			$_REQUEST['quantity'],
+			$_REQUEST['woocommerce-process-checkout-nonce'],
 			$_SERVER['HTTP_REFERER']
 		);
+		$this->reset_validation_only_request();
+		if ( isset( $GLOBALS['wp'] ) ) {
+			unset( $GLOBALS['wp']->query_vars['rest_route'] );
+		}
 		parent::tear_down();
 	}
 
@@ -820,6 +895,70 @@ class ModalCheckoutTest extends WP_UnitTestCase_Blocks { // phpcs:ignore
 			$fields['shipping'],
 			'Shipping fields should be untouched.'
 		);
+	}
+
+	/**
+	 * Hooks that carry the wallet button params.
+	 *
+	 * @return array<string,array{0:string}>
+	 */
+	public function express_checkout_hook_provider() {
+		return [
+			'Stripe'      => [ 'wc_stripe_express_checkout_params' ],
+			'WooPayments'      => [ 'wcpay_express_checkout_js_params' ],
+		];
+	}
+
+	/**
+	 * Wallet buttons take the Newspack UI button radius on modal checkout requests.
+	 *
+	 * @dataProvider express_checkout_hook_provider
+	 *
+	 * @param string $hook Filter name.
+	 */
+	public function test_express_checkout_button_radius_on_modal_checkout( $hook ) {
+		$_REQUEST['modal_checkout'] = '1';
+		$params                     = apply_filters( $hook, [ 'button' => [ 'radius' => '4', 'height' => '48' ] ] );
+
+		$this->assertSame( 8, $params['button']['radius'] );
+		$this->assertSame( '48', $params['button']['height'] );
+	}
+
+	/**
+	 * A missing or non-array button param still receives the radius.
+	 *
+	 * @dataProvider express_checkout_hook_provider
+	 *
+	 * @param string $hook Filter name.
+	 */
+	public function test_express_checkout_button_radius_handles_odd_shapes( $hook ) {
+		$_REQUEST['modal_checkout'] = '1';
+		$missing                    = apply_filters( $hook, [ 'foo' => 'bar' ] );
+		$odd                        = apply_filters( $hook, [ 'button' => 'x' ] );
+
+		$this->assertSame( 8, $missing['button']['radius'] );
+		$this->assertSame( 'bar', $missing['foo'] );
+		$this->assertSame( 8, $odd['button']['radius'] );
+	}
+
+	/**
+	 * Non-array params are returned untouched. Called directly: the hooks always pass arrays.
+	 */
+	public function test_express_checkout_button_radius_returns_non_array_untouched() {
+		$_REQUEST['modal_checkout'] = '1';
+		$this->assertNull( \Newspack_Blocks\Modal_Checkout::set_express_checkout_button_radius( null ) );
+	}
+
+	/**
+	 * Regular checkout pages keep the gateway's radius.
+	 *
+	 * @dataProvider express_checkout_hook_provider
+	 *
+	 * @param string $hook Filter name.
+	 */
+	public function test_express_checkout_button_radius_noop_outside_modal_checkout( $hook ) {
+		$params = [ 'button' => [ 'radius' => '4' ] ];
+		$this->assertSame( $params, apply_filters( $hook, $params ) );
 	}
 
 	/**
@@ -1658,6 +1797,65 @@ class ModalCheckoutTest extends WP_UnitTestCase_Blocks { // phpcs:ignore
 	}
 
 	/**
+	 * Changing the quantity in the modal keeps the modal stamp, though the
+	 * quantity request itself carries no modal signal: without it, a wallet
+	 * payment under a strict Referrer-Policy would not be recognized as modal.
+	 */
+	public function test_update_cart_quantity_keeps_the_modal_stamp() {
+		$this->vouch_for_requested_quantity();
+		$cart = $this->set_mutable_cart( 920, 2, [ 'newspack_modal_checkout_url' => 'https://example.com/?modal_checkout=1' ] );
+
+		\Newspack_Blocks\Modal_Checkout::update_cart_quantity( 920, 5 );
+
+		$item = reset( $cart->contents );
+		$this->assertSame( 'https://example.com/?modal_checkout=1', $item['newspack_modal_checkout_url'] ?? null );
+	}
+
+	/**
+	 * The helper the name-your-price handler re-adds an item through copies the
+	 * item's modal stamp across, for the same reason as a quantity change.
+	 */
+	public function test_carry_modal_checkout_stamp_copies_an_existing_stamp() {
+		$cart_item_data = \Newspack_Blocks\Modal_Checkout::carry_modal_checkout_stamp(
+			[ 'nyp' => 25 ],
+			[ 'newspack_modal_checkout_url' => 'https://example.com/?modal_checkout=1' ]
+		);
+
+		$this->assertSame( 'https://example.com/?modal_checkout=1', $cart_item_data['newspack_modal_checkout_url'] ?? null );
+		$this->assertSame( 25, $cart_item_data['nyp'] );
+	}
+
+	/**
+	 * An item that never carried the stamp does not gain one.
+	 */
+	public function test_carry_modal_checkout_stamp_adds_nothing_without_one() {
+		$cart_item_data = \Newspack_Blocks\Modal_Checkout::carry_modal_checkout_stamp( [ 'nyp' => 25 ], [ 'nyp' => 20 ] );
+
+		$this->assertSame( [ 'nyp' => 25 ], $cart_item_data );
+	}
+
+	/**
+	 * A donation added to the cart from the modal carries the modal stamp,
+	 * like the modal's own cart paths, so the order it becomes is marked.
+	 */
+	public function test_modal_donation_cart_item_carries_modal_stamp() {
+		$this->set_modal_checkout_request();
+
+		$cart_item_data = apply_filters( 'newspack_donations_cart_item_data', [ 'referer' => '' ] );
+
+		$this->assertNotEmpty( $cart_item_data['newspack_modal_checkout_url'] ?? '' );
+	}
+
+	/**
+	 * A donation added outside the modal carries no modal stamp.
+	 */
+	public function test_non_modal_donation_cart_item_has_no_modal_stamp() {
+		$cart_item_data = apply_filters( 'newspack_donations_cart_item_data', [ 'referer' => '' ] );
+
+		$this->assertArrayNotHasKey( 'newspack_modal_checkout_url', $cart_item_data );
+	}
+
+	/**
 	 * A rejected re-add must not leave the cart empty. WooCommerce answers
 	 * update_order_review on an empty cart by replacing the whole checkout form
 	 * with a session-expired notice, so the reader's original line item has to go
@@ -1884,6 +2082,26 @@ class ModalCheckoutTest extends WP_UnitTestCase_Blocks { // phpcs:ignore
 	}
 
 	/**
+	 * A destination carrying its own query string reaches the thank-you page
+	 * whole, instead of its second param becoming a param of the thank-you URL.
+	 */
+	public function test_return_url_keeps_a_destination_that_carries_its_own_query_string() {
+		$this->set_modal_checkout_referer();
+		$destination                        = home_url( '/thanks/?src=a&ref=b' );
+		$_REQUEST['after_success_behavior'] = 'custom';
+		$_REQUEST['after_success_url']      = $destination;
+		$order                              = new WC_Order( 123, 'wc_order_testkey' );
+
+		$url = \Newspack_Blocks\Modal_Checkout::woocommerce_get_return_url( 'https://example.com/checkout/order-received/123/', $order );
+		unset( $_REQUEST['after_success_behavior'], $_REQUEST['after_success_url'] );
+
+		$query = [];
+		wp_parse_str( (string) wp_parse_url( $url, PHP_URL_QUERY ), $query );
+		$this->assertSame( $destination, $query['after_success_url'] ?? null );
+		$this->assertArrayNotHasKey( 'ref', $query );
+	}
+
+	/**
 	 * The order-received URL is untouched when a request carries no modal
 	 * signals.
 	 */
@@ -1908,6 +2126,421 @@ class ModalCheckoutTest extends WP_UnitTestCase_Blocks { // phpcs:ignore
 		$this->assertSame(
 			'https://example.com/checkout/order-received/123/',
 			\Newspack_Blocks\Modal_Checkout::woocommerce_get_return_url( 'https://example.com/checkout/order-received/123/', $order )
+		);
+	}
+
+	/**
+	 * Simulate a Store API checkout request on the given REST route that has
+	 * reached its pre-payment hook, as it has by the time the gateway asks for
+	 * the return URL.
+	 *
+	 * @param string   $rest_route REST route of the request.
+	 * @param WC_Order $order      Order being checked out.
+	 */
+	private function set_store_api_checkout_request( $rest_route, $order ) {
+		$GLOBALS['wp']->query_vars['rest_route'] = $rest_route;
+		do_action( 'woocommerce_store_api_checkout_order_processed', $order );
+	}
+
+	/**
+	 * A wallet checkout whose referer query was stripped still lands on the
+	 * modal thank-you, where the GA4 purchase event fires: the Store API
+	 * checkout request falls back to the order's modal marker.
+	 */
+	public function test_return_url_decorated_for_marked_order_in_store_api_checkout_without_referer() {
+		$order = new WC_Order( 123, 'wc_order_testkey', [], [ \Newspack_Blocks\Modal_Checkout::ORDER_META_KEY => 1 ] );
+		$this->set_store_api_checkout_request( '/wc/store/v1/checkout', $order );
+
+		$url = \Newspack_Blocks\Modal_Checkout::woocommerce_get_return_url( 'https://example.com/checkout/order-received/123/', $order );
+
+		$query = [];
+		wp_parse_str( (string) wp_parse_url( $url, PHP_URL_QUERY ), $query );
+		$this->assertSame( '1', $query['modal_checkout'] ?? null );
+		$this->assertSame( '123', $query['order_id'] ?? null );
+		$this->assertSame( 'wc_order_testkey', $query['key'] ?? null );
+	}
+
+	/**
+	 * A referer cut back to the site's origin, as a strict-origin policy sends
+	 * it, still falls back to the order's modal marker.
+	 */
+	public function test_return_url_decorated_for_marked_order_in_store_api_checkout_with_origin_only_referer() {
+		$_SERVER['HTTP_REFERER'] = 'https://example.com/';
+		$order                   = new WC_Order( 123, 'wc_order_testkey', [], [ \Newspack_Blocks\Modal_Checkout::ORDER_META_KEY => 1 ] );
+		$this->set_store_api_checkout_request( '/wc/store/v1/checkout', $order );
+
+		$url = \Newspack_Blocks\Modal_Checkout::woocommerce_get_return_url( 'https://example.com/checkout/order-received/123/', $order );
+
+		$query = [];
+		wp_parse_str( (string) wp_parse_url( $url, PHP_URL_QUERY ), $query );
+		$this->assertSame( '1', $query['modal_checkout'] ?? null );
+	}
+
+	/**
+	 * A Store API checkout made from another page keeps the standard thank-you
+	 * page, though the order is marked: a reader who left the modal without
+	 * closing it still has the modal stamp in the cart. A referer that kept its
+	 * path is one no query-stripping policy produced.
+	 */
+	public function test_return_url_untouched_for_marked_order_in_store_api_checkout_from_another_page() {
+		$_SERVER['HTTP_REFERER'] = 'https://example.com/checkout/';
+		$order                   = new WC_Order( 123, 'wc_order_testkey', [], [ \Newspack_Blocks\Modal_Checkout::ORDER_META_KEY => 1 ] );
+		$this->set_store_api_checkout_request( '/wc/store/v1/checkout', $order );
+
+		$this->assertSame(
+			'https://example.com/checkout/order-received/123/',
+			\Newspack_Blocks\Modal_Checkout::woocommerce_get_return_url( 'https://example.com/checkout/order-received/123/', $order )
+		);
+	}
+
+	/**
+	 * Outside a Store API checkout submission, a marked order's URL is left
+	 * alone: WooCommerce builds the same URL for the order-received page
+	 * itself, emails and classic order-pay, none of which are inside the modal.
+	 */
+	public function test_return_url_untouched_for_marked_order_outside_store_api_checkout() {
+		$order = new WC_Order( 123, 'wc_order_testkey', [], [ \Newspack_Blocks\Modal_Checkout::ORDER_META_KEY => 1 ] );
+
+		$this->assertSame(
+			'https://example.com/checkout/order-received/123/',
+			\Newspack_Blocks\Modal_Checkout::woocommerce_get_return_url( 'https://example.com/checkout/order-received/123/', $order )
+		);
+	}
+
+	/**
+	 * A request on the checkout route that has not reached its pre-payment
+	 * hook, such as the Store API's read of the draft order, leaves a marked
+	 * order's URL alone: the route alone does not make it a submission.
+	 */
+	public function test_return_url_untouched_for_marked_order_on_checkout_route_before_its_hook() {
+		$GLOBALS['wp']->query_vars['rest_route'] = '/wc/store/v1/checkout';
+		$order                                   = new WC_Order( 123, 'wc_order_testkey', [], [ \Newspack_Blocks\Modal_Checkout::ORDER_META_KEY => 1 ] );
+
+		$this->assertSame(
+			'https://example.com/checkout/order-received/123/',
+			\Newspack_Blocks\Modal_Checkout::woocommerce_get_return_url( 'https://example.com/checkout/order-received/123/', $order )
+		);
+	}
+
+	/**
+	 * Paying for a marked order on the standalone order-pay page keeps the
+	 * standard thank-you page, as classic order-pay does: that page is not
+	 * inside the modal.
+	 */
+	public function test_return_url_untouched_for_marked_order_on_store_api_pay_for_order() {
+		$order = new WC_Order( 123, 'wc_order_testkey', [], [ \Newspack_Blocks\Modal_Checkout::ORDER_META_KEY => 1 ] );
+		$this->set_store_api_checkout_request( '/wc/store/v1/checkout/123', $order );
+
+		$this->assertSame(
+			'https://example.com/checkout/order-received/123/',
+			\Newspack_Blocks\Modal_Checkout::woocommerce_get_return_url( 'https://example.com/checkout/order-received/123/', $order )
+		);
+	}
+
+	/**
+	 * A Store API checkout of an order that is not marked, with no modal
+	 * referer, is a standard checkout and keeps the standard thank-you page.
+	 */
+	public function test_return_url_untouched_for_unmarked_order_in_store_api_checkout() {
+		$order = new WC_Order( 123, 'wc_order_testkey' );
+		$this->set_store_api_checkout_request( '/wc/store/v1/checkout', $order );
+
+		$this->assertSame(
+			'https://example.com/checkout/order-received/123/',
+			\Newspack_Blocks\Modal_Checkout::woocommerce_get_return_url( 'https://example.com/checkout/order-received/123/', $order )
+		);
+	}
+
+	/**
+	 * A cart item carrying the modal stamp marks the order even when the
+	 * request carries no modal signal: the wallet shape where a
+	 * Referrer-Policy stripped the referer query.
+	 */
+	public function test_mark_order_from_cart_stamp_without_request_signals() {
+		$_SERVER['HTTP_REFERER'] = 'https://example.com/checkout/';
+		$order                   = new WC_Order( 123 );
+
+		\Newspack_Blocks\Modal_Checkout::mark_order( null, 'key', [ 'newspack_modal_checkout_url' => 'https://example.com/checkout/?modal_checkout=1' ], $order );
+
+		$this->assertTrue( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( $order ) );
+	}
+
+	/**
+	 * A modal referer marks the order when the cart item carries no stamp
+	 * (express wallet shape: JSON body, no request params).
+	 */
+	public function test_mark_order_from_modal_referer() {
+		$this->set_modal_checkout_referer();
+		$order = new WC_Order( 123 );
+
+		\Newspack_Blocks\Modal_Checkout::mark_order( null, 'key', [], $order );
+
+		$this->assertTrue( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( $order ) );
+	}
+
+	/**
+	 * The modal_checkout request param marks the order (classic card shape).
+	 */
+	public function test_mark_order_from_modal_request_param() {
+		$this->set_modal_checkout_request();
+		$order = new WC_Order( 123 );
+
+		\Newspack_Blocks\Modal_Checkout::mark_order( null, 'key', [], $order );
+
+		$this->assertTrue( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( $order ) );
+	}
+
+	/**
+	 * A standard checkout order is not marked: no stamp, and a referer with
+	 * no modal_checkout query.
+	 */
+	public function test_standard_checkout_order_is_not_marked() {
+		$_SERVER['HTTP_REFERER'] = 'https://example.com/checkout/';
+		$order                   = new WC_Order( 123 );
+
+		\Newspack_Blocks\Modal_Checkout::mark_order( null, 'key', [], $order );
+
+		$this->assertFalse( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( $order ) );
+	}
+
+	/**
+	 * Set WC()->cart to a cart double holding the given items.
+	 *
+	 * @param array $items Cart items, keyed by cart item key.
+	 */
+	private function set_cart_items( $items ) {
+		WC()->cart = new class( $items ) {
+			/**
+			 * Cart items.
+			 *
+			 * @var array
+			 */
+			private $items;
+
+			/**
+			 * Constructor.
+			 *
+			 * @param array $items Cart items.
+			 */
+			public function __construct( $items ) {
+				$this->items = $items;
+			}
+
+			/**
+			 * Get the cart items.
+			 *
+			 * @return array
+			 */
+			public function get_cart() {
+				return $this->items;
+			}
+		};
+	}
+
+	/**
+	 * A Store API draft order is reused with a different cart, and its line
+	 * items are rebuilt from that cart. When nothing in the new cart came from
+	 * the modal, and the request is not modal, the old marker is cleared, so
+	 * the purchase is not reported as a modal one.
+	 */
+	public function test_mark_order_clears_marker_when_rebuilt_from_a_non_modal_cart() {
+		$_SERVER['HTTP_REFERER'] = 'https://example.com/checkout/';
+		$this->set_cart_items( [ 'key' => [ 'product_id' => 34 ] ] );
+		$order = new WC_Order( 123, 'wc_order_testkey', [], [ \Newspack_Blocks\Modal_Checkout::ORDER_META_KEY => 1 ] );
+
+		\Newspack_Blocks\Modal_Checkout::mark_order( null, 'key', [ 'product_id' => 34 ], $order );
+
+		$this->assertFalse( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( $order ) );
+	}
+
+	/**
+	 * The marker reflects the whole cart, not the line item being built: an
+	 * unstamped item built after a stamped one leaves the order marked.
+	 */
+	public function test_mark_order_keeps_marker_when_any_cart_item_is_stamped() {
+		$_SERVER['HTTP_REFERER'] = 'https://example.com/checkout/';
+		$stamped                 = [
+			'product_id'                  => 34,
+			'newspack_modal_checkout_url' => 'https://example.com/checkout/?modal_checkout=1',
+		];
+		$unstamped               = [ 'product_id' => 35 ];
+		$this->set_cart_items(
+			[
+				'stamped'   => $stamped,
+				'unstamped' => $unstamped,
+			]
+		);
+		$order = new WC_Order( 123 );
+
+		\Newspack_Blocks\Modal_Checkout::mark_order( null, 'stamped', $stamped, $order );
+		\Newspack_Blocks\Modal_Checkout::mark_order( null, 'unstamped', $unstamped, $order );
+
+		$this->assertTrue( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( $order ) );
+	}
+
+	/**
+	 * A subscription bought in the modal is not marked, though WooCommerce
+	 * Subscriptions builds its line items from the same stamped cart through
+	 * the same hook: the marker records a purchase, and renewal and resubscribe
+	 * orders take their meta from the subscription.
+	 */
+	public function test_mark_order_skips_subscriptions() {
+		$subscription = new WC_Subscription( [], false, 902 );
+
+		\Newspack_Blocks\Modal_Checkout::mark_order( null, 'key', [ 'newspack_modal_checkout_url' => 'https://example.com/checkout/?modal_checkout=1' ], $subscription );
+
+		$this->assertFalse( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( $subscription ) );
+	}
+
+	/**
+	 * Values that are not a WC_Order are ignored, never marked or reported as
+	 * modal orders, and never fatal.
+	 */
+	public function test_mark_order_ignores_non_order_values() {
+		\Newspack_Blocks\Modal_Checkout::mark_order( null, 'key', [ 'newspack_modal_checkout_url' => 'https://example.com/checkout/?modal_checkout=1' ], null );
+
+		$this->assertFalse( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( null ) );
+		$this->assertFalse( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( 'not-an-order' ) );
+	}
+
+	/**
+	 * The marker is written while WooCommerce builds the order's line items,
+	 * which both the classic and the Store API checkout do, and the hook hands
+	 * mark_order() all four of the arguments it needs.
+	 */
+	public function test_mark_order_is_hooked_on_line_item_creation() {
+		$order = new WC_Order( 123 );
+
+		do_action( 'woocommerce_checkout_create_order_line_item', null, 'key', [ 'newspack_modal_checkout_url' => 'https://example.com/checkout/?modal_checkout=1' ], $order );
+
+		$this->assertTrue( \Newspack_Blocks\Modal_Checkout::is_modal_checkout_order( $order ) );
+	}
+
+	/**
+	 * Helper: clear the request-scoped validation-only trust between tests.
+	 */
+	private function reset_validation_only_request() {
+		$property = new \ReflectionProperty( \Newspack_Blocks\Modal_Checkout::class, 'is_validation_only_request' );
+		$property->setAccessible( true );
+		$property->setValue( null, false );
+	}
+
+	/**
+	 * Helper: run the three filters that consult the validation-only state.
+	 *
+	 * @return array{needs_payment: bool, verify_captcha: bool, createaccount: int}
+	 */
+	private function checkout_filter_outcomes() {
+		$data = \Newspack_Blocks\Modal_Checkout::skip_account_creation(
+			[
+				'createaccount' => 1,
+				'billing_email' => 'nobody-' . wp_rand() . '@example.com',
+			]
+		);
+		return [
+			'needs_payment'  => \Newspack_Blocks\Modal_Checkout::cart_needs_payment( true ),
+			'verify_captcha' => \Newspack_Blocks\Modal_Checkout::recaptcha_verify_captcha( true, '', 'checkout' ),
+			'createaccount'  => $data['createaccount'],
+		];
+	}
+
+	public function test_validation_only_request_flags_alone_change_nothing() {
+		$_REQUEST['modal_checkout']  = '1';
+		$_POST['is_validation_only'] = '1';
+
+		$this->assertSame(
+			[
+				'needs_payment'  => true,
+				'verify_captcha' => true,
+				'createaccount'  => 1,
+			],
+			$this->checkout_filter_outcomes()
+		);
+	}
+
+	public function test_validation_only_flag_is_not_set_outside_the_handler() {
+		// Belt to the filter check above: assert the stored flag directly, not only the
+		// filters that read it. A request shaped like the original exploit — the raw
+		// flags present, process_checkout_action() never reached — must leave the flag
+		// false. Bites against any future code that sets it from the raw request rather
+		// than from the nonce-verified handler.
+		$_REQUEST['modal_checkout']  = '1';
+		$_POST['is_validation_only'] = '1';
+
+		$property = new \ReflectionProperty( \Newspack_Blocks\Modal_Checkout::class, 'is_validation_only_request' );
+		$property->setAccessible( true );
+		$this->assertFalse(
+			$property->getValue(),
+			'The validation-only flag must be set only by the nonce-verified handler.'
+		);
+	}
+
+	public function test_checkout_action_with_invalid_nonce_does_not_trust_validation_only() {
+		$_REQUEST['modal_checkout']               = '1';
+		$_POST['is_validation_only']              = '1';
+		$_POST['newspack_blocks_checkout_action'] = '1';
+		$_POST['newspack_checkout_nonce']         = 'not-a-nonce';
+
+		// Outside AJAX, wp_send_json_error() calls the plain PHP die() and would halt the test
+		// runner; forcing AJAX routes it through wp_die(), which this handler turns into a
+		// catchable exception. Both filters are removed in the finally so they cannot leak
+		// wp_doing_ajax()==true or this handler into later tests.
+		$doing_ajax  = '__return_true';
+		$die_handler = function () {
+			return function () {
+				throw new \WPDieException( 'wp_die' );
+			};
+		};
+		add_filter( 'wp_doing_ajax', $doing_ajax );
+		add_filter( 'wp_die_ajax_handler', $die_handler );
+
+		try {
+			\Newspack_Blocks\Modal_Checkout::process_checkout_action();
+			$this->fail( 'An invalid nonce should stop the handler.' );
+		} catch ( \WPDieException $e ) {
+			// Expected: the handler ended the request before trusting the flag.
+		} finally {
+			remove_filter( 'wp_doing_ajax', $doing_ajax );
+			remove_filter( 'wp_die_ajax_handler', $die_handler );
+		}
+
+		$this->assertTrue( \Newspack_Blocks\Modal_Checkout::cart_needs_payment( true ) );
+		$this->assertArrayNotHasKey( 'woocommerce_checkout_update_totals', $_POST );
+	}
+
+	// Runs the handler to completion, which defines WOOCOMMERCE_CHECKOUT process-globally
+	// via wc_maybe_define_constant(). That define cannot be undone in tear_down(), so any
+	// later test that drives process_checkout_action() would hit the defined() early-return
+	// at class-modal-checkout.php and never reach process_checkout(). Keep this test last,
+	// or give a future full-flow test its own process.
+	public function test_checkout_action_with_valid_nonce_trusts_validation_only() {
+		$_REQUEST['modal_checkout']               = '1';
+		$_POST['is_validation_only']              = '1';
+		$_POST['newspack_blocks_checkout_action'] = '1';
+		$_POST['newspack_checkout_nonce']         = wp_create_nonce( 'newspack_modal_checkout_nonce' );
+
+		WC()->cart = new class() {
+			/**
+			 * The cart has items.
+			 *
+			 * @return bool
+			 */
+			public function is_empty() {
+				return false;
+			}
+		};
+
+		\Newspack_Blocks\Modal_Checkout::process_checkout_action();
+
+		$this->assertSame( 1, WC()->process_checkout_calls );
+		$this->assertSame( '1', $_POST['woocommerce_checkout_update_totals'] );
+		$this->assertSame(
+			[
+				'needs_payment'  => false,
+				'verify_captcha' => false,
+				'createaccount'  => 0,
+			],
+			$this->checkout_filter_outcomes()
 		);
 	}
 }

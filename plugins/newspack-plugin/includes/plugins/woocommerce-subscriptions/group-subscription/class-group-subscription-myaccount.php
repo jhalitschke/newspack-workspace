@@ -56,7 +56,8 @@ class Group_Subscription_MyAccount {
 		// Access Control feature flag. None of these hooks need to run on sites
 		// that haven't been migrated, and the `group` endpoint / management
 		// flows should not exist there. The flag composes with the
-		// `Memberships::is_active()` redirect in `resolve_group_landing()`: the
+		// `is_group_page_available()` redirect in `resolve_group_landing()`, which the
+		// post-checkout prompt also checks before linking to the group page: the
 		// flag is the outer gate, the Memberships check the inner redirect.
 		if ( ! Content_Gate::is_newspack_feature_enabled() ) {
 			return;
@@ -119,6 +120,15 @@ class Group_Subscription_MyAccount {
 	}
 
 	/**
+	 * Whether the group page renders, rather than redirecting to the dashboard.
+	 *
+	 * @return bool
+	 */
+	public static function is_group_page_available(): bool {
+		return ! Memberships::is_active() && class_exists( __NAMESPACE__ . '\\My_Account_UI_V1' );
+	}
+
+	/**
 	 * Add manage members query var.
 	 *
 	 * @param array $query_vars Query vars.
@@ -148,7 +158,7 @@ class Group_Subscription_MyAccount {
 	 * @param mixed $value Subscription ID passed as the endpoint value, if any.
 	 */
 	public static function resolve_group_landing( $value ) {
-		if ( Memberships::is_active() || ! class_exists( __NAMESPACE__ . '\\My_Account_UI_V1' ) ) {
+		if ( ! self::is_group_page_available() ) {
 			wp_safe_redirect( wc_get_account_endpoint_url( 'dashboard' ) );
 			exit;
 		}
@@ -479,7 +489,7 @@ class Group_Subscription_MyAccount {
 		self::verify_active( $subscription_id, $redirect_url, 'invites' );
 
 		$email  = filter_input( INPUT_POST, 'newspack-group-subscription-invite-email', FILTER_SANITIZE_EMAIL ) ?? '';
-		$invite = Group_Subscription_Invite::generate_invite( $subscription_id, $email );
+		$invite = Group_Subscription_Invite::generate_invite( $subscription_id, $email, true, Group_Subscription_Invite::SOURCE_MY_ACCOUNT );
 
 		self::redirect(
 			$invite,
@@ -612,9 +622,15 @@ class Group_Subscription_MyAccount {
 	 */
 	public static function remove_deleted_user_from_groups( $user_id ) {
 		$group_ids = Group_Subscription::get_group_subscriptions_for_user( $user_id, true );
+		$left_ids  = [];
 		foreach ( $group_ids as $subscription_id ) {
-			\delete_user_meta( $user_id, Group_Subscription::GROUP_SUBSCRIPTION_USER_META_KEY, $subscription_id );
+			if ( \delete_user_meta( $user_id, Group_Subscription::GROUP_SUBSCRIPTION_USER_META_KEY, $subscription_id ) ) {
+				$left_ids[] = $subscription_id;
+			}
 			\delete_user_meta( $user_id, Group_Subscription::get_member_joined_meta_key( $subscription_id ) );
+		}
+		if ( ! empty( $left_ids ) ) {
+			Group_Subscription::announce_memberships_changed( (int) $user_id, [], $left_ids );
 		}
 	}
 
@@ -758,10 +774,11 @@ class Group_Subscription_MyAccount {
 		[ $subscription_id, $redirect_url ] = self::get_subscription_context();
 
 		$subscription = WooCommerce_Subscriptions::sanitize_subscription( $subscription_id );
-		// Guard the current-user id so a logged-out request (uid 0) never reads as
-		// the owner of an ownerless (owner 0) subscription.
-		$is_owner = $subscription && get_current_user_id() && get_current_user_id() === (int) $subscription->get_user_id();
-		if ( ! $subscription || ( ! $is_owner && ! current_user_can( 'manage_woocommerce' ) ) ) {
+		// Group_Subscription::user_can_manage_roles() is the single authority for
+		// this rule, shared with the REST endpoint the admin wizard writes through,
+		// so the two surfaces cannot drift. It carries the uid-0 guard that keeps a
+		// logged-out request from reading as the owner of an ownerless subscription.
+		if ( ! Group_Subscription::user_can_manage_roles( get_current_user_id(), $subscription ) ) {
 			$error_message = sprintf(
 				/* translators: %s: lowercase singular group label (e.g. "group", "team"). */
 				__( 'Only the owner can change who manages this %s.', 'newspack-plugin' ),
@@ -785,16 +802,22 @@ class Group_Subscription_MyAccount {
 		$member = get_userdata( $member_id );
 		$name   = $member ? newspack_get_user_display_label( $member ) : __( 'This member', 'newspack-plugin' );
 
-		self::redirect(
-			$result,
-			$redirect_url,
-			'members',
-			'manager' === $role
-				/* translators: %s: member display name. */
-				? sprintf( __( '%s is now a manager.', 'newspack-plugin' ), $name )
-				/* translators: %s: member display name. */
-				: sprintf( __( '%s is no longer a manager.', 'newspack-plugin' ), $name )
-		);
+		if ( 'manager' === $role ) {
+			/* translators: %s: member display name. */
+			$success_message = sprintf( __( '%s is now a manager.', 'newspack-plugin' ), $name );
+		} else {
+			/* translators: %s: member display name. */
+			$success_message = sprintf( __( '%s is no longer a manager.', 'newspack-plugin' ), $name );
+			// Demoting a manager leaves the group's invite link working, and the two controls sit
+			// on the same page, so name the one that does stop a link in circulation. Only when
+			// there is a live link to stop: the read runs after the demotion, so a legacy key the
+			// removal has just revoked is already gone from it.
+			if ( Group_Subscription_Invite::get_link_invite( $subscription ) ) {
+				$success_message .= ' ' . __( 'To stop the invite link for this group, regenerate it.', 'newspack-plugin' );
+			}
+		}
+
+		self::redirect( $result, $redirect_url, 'members', $success_message );
 	}
 }
 Group_Subscription_MyAccount::init();
