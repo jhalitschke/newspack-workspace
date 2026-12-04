@@ -695,6 +695,68 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 	}
 
 	/**
+	 * The marker says that content these blocks can show has changed. Core inserts
+	 * oembed_cache posts as 'publish' while a front-end render resolves an embed,
+	 * and customize_changeset, wp_global_styles and nav menu items transition
+	 * through these statuses too. None of them can appear in one of these blocks,
+	 * and each would otherwise make every cached block on the site out of date.
+	 */
+	public function test_marker_ignores_post_types_the_blocks_cannot_show() {
+		$this->assertFalse( is_post_type_viewable( 'oembed_cache' ), 'oembed_cache is not a viewable post type.' );
+
+		$hidden_id = self::factory()->post->create(
+			[
+				'post_type'   => 'oembed_cache',
+				'post_status' => 'publish',
+			]
+		);
+
+		$this->assertSame(
+			0,
+			$this->invoke_static_method( 'get_content_changed_at', [] ),
+			'Publishing a post type the blocks never query must not move the marker.'
+		);
+
+		// A site whose blocks do query such a type can opt it back in.
+		$opt_in = function ( $affects, $post_type ) {
+			return 'oembed_cache' === $post_type ? true : $affects;
+		};
+		add_filter( 'newspack_blocks_cache_content_change_post_type', $opt_in, 10, 2 );
+		Newspack_Blocks_Caching::record_content_change( 'publish', 'draft', get_post( $hidden_id ) );
+		remove_filter( 'newspack_blocks_cache_content_change_post_type', $opt_in, 10 );
+
+		$this->assertGreaterThan(
+			0,
+			$this->invoke_static_method( 'get_content_changed_at', [] ),
+			'The filter must let a site opt a post type back in.'
+		);
+	}
+
+	/**
+	 * A publish that lands in the same second as the render it raced must not be
+	 * lost. Entries carry a timestamp taken before their render, and the staleness
+	 * comparison is inclusive, so an entry stamped at the marker counts as out of
+	 * date rather than current.
+	 */
+	public function test_publish_in_the_same_second_as_a_render_is_noticed() {
+		$this->go_to_singular_post();
+
+		$block_data                      = $this->get_cacheable_block_data( [ 'same-second-test' => true ] );
+		list( $cache_key, $cache_group ) = $this->seed_cache_entry( $block_data, 0, '<div>raced the publish</div>' );
+
+		$seeded = wp_cache_get( $cache_key, $cache_group );
+		$this->set_static_property( 'content_changed_at', (int) $seeded['timestamp_generated'] );
+
+		$cached = Newspack_Blocks_Caching::get_cached_block_data( $block_data );
+
+		$this->assertIsArray( $cached, 'Inside the grace window the entry is still served.' );
+		$this->assertTrue(
+			$cached['is_stale'],
+			'An entry stamped in the same second as the content change must be treated as out of date.'
+		);
+	}
+
+	/**
 	 * On the inline fallback path the response is detached but the PHP worker is
 	 * not. A page whose blocks all go stale at once — what a publish does — must
 	 * not occupy that worker for the sum of every cold render; the jobs over the

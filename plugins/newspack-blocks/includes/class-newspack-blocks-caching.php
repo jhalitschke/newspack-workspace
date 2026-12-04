@@ -108,7 +108,7 @@ class Newspack_Blocks_Caching {
 		// Also registered outside the front-end gate: content changes happen in the
 		// admin, over the REST API and on cron (a scheduled post going live), none
 		// of which pass that gate, and all of which have to move the marker.
-		add_action( 'transition_post_status', [ __CLASS__, 'record_content_change' ], 10, 2 );
+		add_action( 'transition_post_status', [ __CLASS__, 'record_content_change' ], 10, 3 );
 		add_action( 'deleted_post', [ __CLASS__, 'record_content_deletion' ], 10, 2 );
 	}
 
@@ -252,11 +252,16 @@ class Newspack_Blocks_Caching {
 	 * marker to a cache eviction is harmless: entries then simply fall back to
 	 * being judged on age alone, which is the behavior without this marker.
 	 *
-	 * @param string $new_status New post status. Empty when called directly.
-	 * @param string $old_status Old post status.
+	 * @param string       $new_status New post status. Empty when called directly.
+	 * @param string       $old_status Old post status.
+	 * @param WP_Post|null $post       The post that transitioned, when one is known.
 	 */
-	public static function record_content_change( $new_status = '', $old_status = '' ) {
+	public static function record_content_change( $new_status = '', $old_status = '', $post = null ) {
 		if ( '' !== $new_status && 'publish' !== $new_status && 'publish' !== $old_status ) {
+			return;
+		}
+
+		if ( $post instanceof WP_Post && ! self::post_type_affects_blocks( $post->post_type ) ) {
 			return;
 		}
 
@@ -276,7 +281,39 @@ class Newspack_Blocks_Caching {
 		if ( $post instanceof WP_Post && 'publish' !== $post->post_status ) {
 			return;
 		}
-		self::record_content_change();
+		self::record_content_change( '', '', $post );
+	}
+
+	/**
+	 * Whether publishing or deleting this post type can change what a cached block
+	 * shows, and so whether it should mark entries out of date.
+	 *
+	 * Status alone is too broad a signal. Core inserts oembed_cache posts as
+	 * 'publish' while a front-end render resolves an embed, and customize_changeset,
+	 * wp_global_styles and nav menu items all transition through these statuses too.
+	 * None of them can appear in one of these blocks, and each would otherwise make
+	 * every cached block on the site out of date — and, past the grace window,
+	 * rendered synchronously.
+	 *
+	 * Viewability is the same test Homepage Posts applies to its own queries, so the
+	 * marker tracks the post types the blocks can actually list. A site whose blocks
+	 * query something else can say so through the filter.
+	 *
+	 * @param string $post_type Post type name.
+	 * @return bool True if a change to this post type should move the marker.
+	 */
+	protected static function post_type_affects_blocks( $post_type ) {
+		/**
+		 * Filters whether a change to a post type marks cached blocks out of date.
+		 *
+		 * @param bool   $affects   Whether the post type can appear in a cached block.
+		 * @param string $post_type Post type name.
+		 */
+		return (bool) apply_filters(
+			'newspack_blocks_cache_content_change_post_type',
+			is_post_type_viewable( $post_type ),
+			$post_type
+		);
 	}
 
 	/**
@@ -551,8 +588,13 @@ class Newspack_Blocks_Caching {
 		// regeneration instead of a synchronous re-render in each request. Past that
 		// window nothing has refreshed it, and it is discarded and rendered
 		// synchronously — exactly what would have happened without this layer.
+		// The comparison is inclusive, and a regenerated entry is stamped from before
+		// its render (see regenerate_job()). A publish that lands in the same second
+		// as a render, or while one is running, would otherwise leave behind an entry
+		// that is judged current and never refreshed until the soft TTL comes round —
+		// or, with no background mechanism available, until the hard TTL.
 		$changed_at  = self::get_content_changed_at();
-		$is_outdated = $swr_enabled && $changed_at > $generated_at;
+		$is_outdated = $swr_enabled && $changed_at >= $generated_at;
 
 		if ( $is_outdated && $changed_at + self::get_stale_grace() < time() ) {
 			// ...unless a regeneration is already claimed for this block. Rendering
@@ -911,8 +953,9 @@ class Newspack_Blocks_Caching {
 
 		$restore = self::setup_regeneration_context( $job );
 
-		// Stamped before the render, not after: a cold render takes tens of seconds,
-		// and a publish during one must not be hidden by a timestamp that postdates it.
+		// Stamped before the render, not after: see the staleness comparison in
+		// get_cached_block_data(). A cold render takes tens of seconds, and a publish
+		// during one must not be hidden by a timestamp that postdates it.
 		$generated_at = time();
 
 		self::$is_regenerating = true;
