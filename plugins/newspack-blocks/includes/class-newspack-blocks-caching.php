@@ -897,7 +897,23 @@ class Newspack_Blocks_Caching {
 	protected static function regenerate_job( $job ) {
 		$cache_group = $job['cache_group'];
 		$lock_key    = $job['lock_key'];
-		$restore     = self::setup_regeneration_context( $job );
+
+		// What this render produces is served to logged-out visitors, so it has to be
+		// rendered as one. A job can run inside a request carrying an editor's
+		// session: Action Scheduler's async runner forwards the dispatching admin
+		// request's cookies to admin-ajax, and the Run link on Tools > Scheduled
+		// Actions executes in the admin's own request. Newspack_Blocks::
+		// get_included_post_statuses() honours includedPostStatuses for anyone who
+		// can edit_others_posts, so without this the draft and scheduled posts an
+		// editor may preview would be written into the entry the public is served.
+		$previous_user = get_current_user_id();
+		wp_set_current_user( 0 );
+
+		$restore = self::setup_regeneration_context( $job );
+
+		// Stamped before the render, not after: a cold render takes tens of seconds,
+		// and a publish during one must not be hidden by a timestamp that postdates it.
+		$generated_at = time();
 
 		self::$is_regenerating = true;
 		try {
@@ -917,6 +933,7 @@ class Newspack_Blocks_Caching {
 		} finally {
 			self::$is_regenerating = false;
 			$restore();
+			wp_set_current_user( $previous_user );
 		}
 
 		if ( '' === trim( (string) $fresh_html ) ) {
@@ -925,7 +942,7 @@ class Newspack_Blocks_Caching {
 		}
 
 		$cache_data = [
-			'timestamp_generated' => time(),
+			'timestamp_generated' => $generated_at,
 			'cached_content'      => $fresh_html,
 		];
 		foreach ( $job['cache_keys'] as $cache_key ) {

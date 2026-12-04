@@ -659,6 +659,42 @@ class CachingTest extends WP_UnitTestCase { // phpcs:ignore
 	}
 
 	/**
+	 * The entry a regeneration writes is served to logged-out visitors, so the
+	 * render must not inherit the session of whoever happened to trigger the job.
+	 * Action Scheduler's async runner dispatches from an admin request and forwards
+	 * its cookies, so an editor's capabilities would otherwise decide what goes
+	 * into the public cache.
+	 */
+	public function test_regeneration_renders_as_the_anonymous_user() {
+		$editor_id = self::factory()->user->create( [ 'role' => 'editor' ] );
+		wp_set_current_user( $editor_id );
+
+		$user_during_render = null;
+		$observer           = function ( $html ) use ( &$user_during_render ) {
+			$user_during_render = get_current_user_id();
+			return $html;
+		};
+		add_filter( 'render_block', $observer );
+
+		$block_data = $this->get_renderable_block_data( 'rendered anonymously' );
+		$lock_key   = 'lock_' . self::CACHE_GROUP_FOR_TEST . '_np_cached_block_anon';
+		$this->invoke_static_method( 'acquire_regeneration_lock', [ $lock_key, self::CACHE_GROUP_FOR_TEST ] );
+
+		Newspack_Blocks_Caching::handle_regeneration_job(
+			$this->make_job( $block_data, [ 'np_cached_block_anon_0' ], $lock_key )
+		);
+
+		remove_filter( 'render_block', $observer );
+
+		$this->assertSame( 0, $user_during_render, 'The regeneration render must run as the logged-out user.' );
+		$this->assertSame( $editor_id, get_current_user_id(), 'The triggering request gets its own user back.' );
+		$this->assertIsArray(
+			wp_cache_get( 'np_cached_block_anon_0', self::CACHE_GROUP_FOR_TEST ),
+			'The entry is still written; only the user rendering it changes.'
+		);
+	}
+
+	/**
 	 * On the inline fallback path the response is detached but the PHP worker is
 	 * not. A page whose blocks all go stale at once — what a publish does — must
 	 * not occupy that worker for the sum of every cold render; the jobs over the
